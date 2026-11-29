@@ -35,26 +35,48 @@ public func requirementFloor(_ req: Requirement) -> SemVer? {
     }
 }
 
+/// Whether SwiftPM would accept `v` for `req`.
 public func satisfies(_ req: Requirement, _ v: SemVer) -> Bool {
+    if case let .version(.exact, exact) = req { return parseVersion(exact) == v }
+    guard let (lo, hi) = versionRange(req) else { return false }
+    return rangeContains(lo, hi, v)
+}
+
+/// The half-open range SwiftPM turns a version requirement into: `from:` → `v..<(major+1).0.0`,
+/// `upToNextMinor` → `v..<major.(minor+1).0`, and a closed range `a...b` → `a..<b.major.b.minor.(b.patch+1)`
+/// (keeping `b`'s prerelease identifiers). There is no special case for 0.x.
+func versionRange(_ req: Requirement) -> (SemVer, SemVer)? {
     switch req {
     case let .version(.upToNextMajor, min):
-        guard let min = parseVersion(min) else { return false }
-        return v >= min && v.major == min.major
+        guard let lo = parseVersion(min) else { return nil }
+        return (lo, SemVer(lo.major + 1, 0, 0))
     case let .version(.upToNextMinor, min):
-        guard let min = parseVersion(min) else { return false }
-        return v >= min && v.major == min.major && v.minor == min.minor
-    case let .version(.exact, exact):
-        return parseVersion(exact) == v
+        guard let lo = parseVersion(min) else { return nil }
+        return (lo, SemVer(lo.major, lo.minor + 1, 0))
     case let .range(lower, upper, closed):
-        guard let lo = parseVersion(lower), let hi = parseVersion(upper) else { return false }
-        return v >= lo && (closed ? v <= hi : v < hi)
+        guard let lo = parseVersion(lower), let hi = parseVersion(upper) else { return nil }
+        return (lo, closed ? SemVer(hi.major, hi.minor, hi.patch + 1, prerelease: hi.prerelease) : hi)
     default:
-        return false
+        return nil
     }
+}
+
+/// SwiftPM's `Range<Version>.contains(version:)` (swift-tools-support-core): a prerelease is only in range
+/// when one of the bounds is itself a prerelease, and never when it is a prerelease of a release upper bound
+/// (`2.0.0-beta` is not in `..<2.0.0`). An empty or inverted range admits nothing.
+func rangeContains(_ lo: SemVer, _ hi: SemVer, _ v: SemVer) -> Bool {
+    guard lo < hi else { return false }
+    if v.isPrerelease {
+        if !lo.isPrerelease && !hi.isPrerelease { return false }
+        if !hi.isPrerelease && hi.release == v.release { return false }
+    }
+    return lo <= v && v < hi
 }
 
 /// Builds the requirement that moves `current` to `version`.
 /// Keeps the existing kind unless `kind` is given; branch/revision pins become `^version`.
+/// A range keeps its upper bound only while the new range still admits `version`; otherwise it
+/// becomes `version..<nextMajor`, so the result never locks out its own target.
 public func bumpRequirement(_ current: Requirement, _ version: SemVer, kind: VersionKind? = nil) -> Requirement {
     let v = version.description
     if let kind { return .version(kind, v) }
@@ -62,9 +84,8 @@ public func bumpRequirement(_ current: Requirement, _ version: SemVer, kind: Ver
     case let .version(k, _):
         return .version(k, v)
     case let .range(_, upper, closed):
-        if let hi = parseVersion(upper), closed ? version <= hi : version < hi {
-            return .range(lower: v, upper: upper, closed: closed)
-        }
+        let kept = Requirement.range(lower: v, upper: upper, closed: closed)
+        if satisfies(kept, version) { return kept }
         return .range(lower: v, upper: "\(version.major + 1).0.0", closed: false)
     default:
         return .version(.upToNextMajor, v)

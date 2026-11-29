@@ -42,6 +42,10 @@ final class TagParsingTests: XCTestCase {
         XCTAssertNil(normalizeVersion("1.2.3.4"))
         XCTAssertNil(normalizeVersion("release-1.0"))
     }
+
+    func testOnlyLowercaseVPrefixLikeSwiftPM() {
+        XCTAssertEqual(parseLsRemote("a\trefs/tags/v1.5.0\nb\trefs/tags/V1.6.0").map(\.description), ["1.5.0"])
+    }
 }
 
 final class AnalyzeTests: XCTestCase {
@@ -120,6 +124,20 @@ final class AnalyzeTests: XCTestCase {
         XCTAssertEqual(a.minor, "1.1.0")
     }
 
+    func testLaterMajorDoesNotMakeBetaFloorStale() {
+        let a = analyze(dep(.version(.upToNextMajor, "5.0.0-beta")), pin: Pin(version: "5.0.0-beta.2"),
+                        tags: versions(["6.0.0", "5.0.0-beta.2", "5.0.0-beta"]))
+        XCTAssertEqual(a.baseline, "5.0.0-beta.2")
+        XCTAssertNil(a.patch)
+        XCTAssertEqual(a.major, "6.0.0")
+    }
+
+    func testInRangeFollowsSwiftPMPrereleaseRule() {
+        let a = analyze(dep(.version(.upToNextMajor, "1.0.0")), pin: nil, tags: versions(["1.1.0-beta.1", "1.0.0"]), includePrerelease: true)
+        XCTAssertEqual(a.minor, "1.1.0-beta.1")
+        XCTAssertEqual(a.inRange, false)
+    }
+
     func testBranchPinsReportLatestRelease() {
         let a = analyze(dep(.branch("main")), pin: nil, tags: tags)
         XCTAssertEqual(a.status, .pinned)
@@ -145,6 +163,25 @@ final class RequirementTests: XCTestCase {
         XCTAssertFalse(satisfies(.version(.upToNextMinor, "1.2.0"), v("1.3.0")))
         XCTAssertFalse(satisfies(.range(lower: "1.0.0", upper: "2.0.0", closed: false), v("2.0.0")))
         XCTAssertTrue(satisfies(.range(lower: "1.0.0", upper: "2.0.0", closed: true), v("2.0.0")))
+        XCTAssertTrue(satisfies(.version(.upToNextMajor, "0.1.0"), v("0.9.0")))
+        XCTAssertFalse(satisfies(.version(.upToNextMajor, "0.1.0"), v("1.0.0")))
+    }
+
+    // Mirrors swift-tools-support-core's Range<Version>.contains(version:).
+    func testSatisfiesPrereleaseRules() {
+        let major1 = Requirement.version(.upToNextMajor, "1.0.0")
+        XCTAssertFalse(satisfies(major1, v("1.1.0-beta.1")))
+        XCTAssertFalse(satisfies(.range(lower: "1.0.0", upper: "2.0.0", closed: false), v("2.0.0-beta.1")))
+        XCTAssertFalse(satisfies(.range(lower: "1.0.0", upper: "2.0.0", closed: true), v("2.0.1-beta.1")))
+        let beta = Requirement.version(.upToNextMajor, "2.0.0-beta.1")
+        XCTAssertTrue(satisfies(beta, v("2.0.0-beta.1")))
+        XCTAssertTrue(satisfies(beta, v("2.0.0-beta.2")))
+        XCTAssertTrue(satisfies(beta, v("2.5.0-beta")))
+        XCTAssertTrue(satisfies(beta, v("2.0.0")))
+        XCTAssertFalse(satisfies(beta, v("3.0.0-alpha")))
+        XCTAssertFalse(satisfies(.range(lower: "2.0.0-beta.1", upper: "2.0.0", closed: false), v("2.0.0-beta.1")))
+        XCTAssertTrue(satisfies(.range(lower: "1.0.0", upper: "2.0.0-beta.1", closed: true), v("2.0.0")))
+        XCTAssertTrue(satisfies(.range(lower: "1.0.0", upper: "2.0.0-rc.1", closed: false), v("2.0.0-beta.1")))
     }
 
     func testSameRequirementIgnoresSpelling() {
@@ -160,7 +197,20 @@ final class RequirementTests: XCTestCase {
         XCTAssertEqual(fmt(.range(lower: "1.0.0", upper: "2.0.0", closed: false), "1.4.0"), ">=1.4.0 <2.0.0")
         XCTAssertEqual(fmt(.range(lower: "1.0.0", upper: "2.0.0", closed: false), "2.1.0"), ">=2.1.0 <3.0.0")
         XCTAssertEqual(fmt(.branch("main"), "1.4.0"), "^1.4.0")
+        XCTAssertEqual(fmt(.range(lower: "1.0.0", upper: "2.0.0", closed: true), "2.0.0"), ">=2.0.0 <=2.0.0")
         XCTAssertEqual(formatRequirement(bumpRequirement(.version(.upToNextMajor, "1.0.0"), v("1.4.0"), kind: .exact)), "=1.4.0")
+    }
+
+    func testBumpNeverLocksOutItsTarget() {
+        func fmt(_ r: Requirement, _ s: String) -> String { formatRequirement(bumpRequirement(r, v(s))) }
+        // "2.0.0-beta.1"..<"2.0.0" admits nothing in SwiftPM.
+        XCTAssertEqual(fmt(.range(lower: "1.0.0", upper: "2.0.0", closed: false), "2.0.0-beta.1"), ">=2.0.0-beta.1 <3.0.0")
+        XCTAssertEqual(fmt(.range(lower: "1.0.0", upper: "3.0.0", closed: false), "2.0.0-beta.1"), ">=2.0.0-beta.1 <3.0.0")
+        XCTAssertEqual(fmt(.range(lower: "1.0.0", upper: "2.0.0", closed: true), "2.0.0-beta.1"), ">=2.0.0-beta.1 <=2.0.0")
+        for (r, t) in [(Requirement.version(.upToNextMinor, "1.0.0"), "1.1.0-rc.1"), (.range(lower: "1.0.0", upper: "2.0.0", closed: false), "2.0.0-beta.1"),
+                       (.range(lower: "1.0.0", upper: "1.5.0", closed: true), "1.5.0"), (.branch("main"), "3.0.0-alpha")] {
+            XCTAssertTrue(satisfies(bumpRequirement(r, v(t)), v(t)), "\(r) -> \(t)")
+        }
     }
 
     func testIdentity() {

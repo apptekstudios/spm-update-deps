@@ -149,7 +149,7 @@ m	pkg	req	resolved	patch	minor	major	status
 0	Kingfisher	~7.0.0	-	-	7.12.0	8.13.0	major
 ```
 
-A JSON dependency looks like this. The `inRange` field means the current requirement already allows the update, so a re-resolve is enough.
+A JSON dependency looks like this. The `inRange` field means the current requirement already allows the update, so no manifest edit is needed: `swift package update <pkg>` (or Xcode's Update to Latest Package Versions) picks it up. A plain resolve keeps the existing pin.
 
 ```json
 {"m":0,"name":"Alamofire","url":"https://github.com/Alamofire/Alamofire.git","req":"^5.0.0",

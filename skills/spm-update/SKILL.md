@@ -41,7 +41,7 @@ Check for it with `spm-update --version`. If it is missing, install it, asking t
    - Add `--urls` for repository URLs. Release notes for GitHub repos are at `<url>/releases`.
      Read them only for `major` bumps.
    - Use `--json` for structured output. Its fields: `inRange` = already allowed by `req`
-     (a re-resolve is enough); `versions` (with `--versions`) = newer tags.
+     (no edit needed; `swift package update <pkg>` picks it up); `versions` (with `--versions`) = newer tags.
 2. **Decide** per package: `patch` and `minor` are normally safe. A `major` needs a look at
    the changelog and at the call sites.
 3. **Preview**, then **apply** in one call:

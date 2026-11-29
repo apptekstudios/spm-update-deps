@@ -357,11 +357,15 @@ public func analyze(_ dep: Dependency, pin: Pin?, tags: TagResult?, includePrere
     let floor = requirementFloor(dep.req)
     // A requirement still on a prerelease (`from: "5.0.0-beta"`) whose release is out is compared from
     // that floor, even if Package.resolved already picked the release up, so the move off beta/rc is flagged.
-    let floorAwaitsRelease = floor.map { f in f.isPrerelease && all.contains { !$0.isPrerelease && $0 >= f.release } } ?? false
+    // Only a release the requirement admits counts: a later major does not make the beta floor stale.
+    let floorAwaitsRelease = floor.map { f in
+        f.isPrerelease && all.contains { !$0.isPrerelease && $0 >= f.release && satisfies(dep.req, $0) }
+    } ?? false
     let baseline: SemVer? = pinned ? nil
         : (!floorAwaitsRelease && resolved.map { satisfies(dep.req, $0) } == true) ? resolved : floor
-    // Prereleases are opt-in, except that a prerelease baseline (`from: "5.0.0-beta"`) already
-    // opts into later prereleases of that same version, as SwiftPM does.
+    // Prereleases are opt-in, except that a prerelease baseline (`from: "5.0.0-beta"`) opts into later
+    // prereleases of that same version. SwiftPM admits every prerelease in range once a bound is a
+    // prerelease; this is deliberately narrower so a beta floor doesn't surface every later beta.
     let candidates = all.filter { v in
         if includePrerelease || !v.isPrerelease { return true }
         guard let b = baseline, b.isPrerelease else { return false }

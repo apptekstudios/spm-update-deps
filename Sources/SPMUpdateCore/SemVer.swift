@@ -86,7 +86,8 @@ extension Character {
     var isASCIILetter: Bool { isASCII && isLetter }
 }
 
-/// Normalizes a version string the way SwiftPM reads tags: optional `v` prefix, `1.2` → `1.2.0`,
+/// Normalizes a version string the way SwiftPM reads tags: optional lowercase `v` prefix (SwiftPM
+/// ignores `V1.2.3` tags), `1.2` → `1.2.0`,
 /// and numeric components read as integers (`26.09.25` → `26.9.25`, used by calendar versioning).
 public func normalizeVersion(_ raw: String) -> String? {
     parseVersion(raw)?.description
@@ -94,7 +95,7 @@ public func normalizeVersion(_ raw: String) -> String? {
 
 public func parseVersion(_ raw: String) -> SemVer? {
     var s = Substring(raw.trimmingCharacters(in: .whitespaces))
-    if s.first == "v" || s.first == "V" { s = s.dropFirst() }
+    if s.first == "v" { s = s.dropFirst() }
     // Numeric core, then an optional `-prerelease` / `+build` suffix validated strictly.
     var nums: [Int] = []
     var i = s.startIndex
