@@ -37,7 +37,10 @@ final class TagParsingTests: XCTestCase {
         XCTAssertLessThan(v("1.0.0-beta.2"), v("1.0.0-beta.11"))
         XCTAssertLessThan(v("1.0.0-rc.1"), v("1.0.0"))
         XCTAssertNil(SemVer(strict: "01.0.0"))
-        XCTAssertNil(SemVer(strict: "1.0.0-01"))
+        // Prerelease identifiers follow SwiftPM, which allows leading zeros and empty identifiers.
+        XCTAssertEqual(SemVer(strict: "1.0.0-rc.01")?.prerelease, ["rc", "01"])
+        XCTAssertEqual(parseLsRemote("a\trefs/tags/1.0.0-rc.01\nb\trefs/tags/1.0.0-").map(\.description), ["1.0.0-rc.01", "1.0.0-"])
+        XCTAssertNil(SemVer(strict: "1.0.0-rc_1"))
         XCTAssertEqual(normalizeVersion("v1.2.3+build.5"), "1.2.3")
         XCTAssertNil(normalizeVersion("1.2.3.4"))
         XCTAssertNil(normalizeVersion("release-1.0"))

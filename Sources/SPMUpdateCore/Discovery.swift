@@ -78,24 +78,49 @@ public func parseResolved(_ data: Data) -> [String: Pin] {
 private let swiftpmResolved = "xcshareddata/swiftpm/Package.resolved"
 
 /// Finds the Package.resolved that belongs to a manifest.
+///
+/// Xcode resolves packages per opened container and keeps the result in that container's
+/// `xcshareddata/swiftpm/Package.resolved`. A project that a workspace references (`App.xcworkspace`
+/// next to `App.xcodeproj`, as CocoaPods and multi-project setups use) is built from the workspace,
+/// so that file wins; the project's own `project.xcworkspace` copy is then often stale. Otherwise the
+/// embedded file is used, then any sibling workspace's.
 func findResolvedFile(_ manifestPath: String, _ type: ManifestType) -> String? {
     if type == .package {
         let p = Path.join(Path.dirname(manifestPath), "Package.resolved")
         return Path.exists(p) ? p : nil
     }
     let xcodeproj = Path.dirname(manifestPath)
+    let own = Path.basename(xcodeproj).replacingOccurrences(of: ".xcodeproj", with: "") + ".xcworkspace"
+    func workspaces(in dir: String) -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        return names.filter { $0.hasSuffix(".xcworkspace") }.sorted { ($0 == own ? 0 : 1, $0) < ($1 == own ? 0 : 1, $1) }
+            .map { Path.join(dir, $0) }
+    }
+    let parent = Path.dirname(xcodeproj)
+    let siblings = workspaces(in: parent)
+    let nearby = siblings + workspaces(in: Path.dirname(parent))
+    for ws in nearby where workspaceReferences(ws, xcodeproj) {
+        let p = Path.join(ws, swiftpmResolved)
+        if Path.exists(p) { return p }
+    }
     let embedded = Path.join(Path.join(xcodeproj, "project.xcworkspace"), swiftpmResolved)
     if Path.exists(embedded) { return embedded }
-    // A sibling workspace (e.g. App.xcworkspace next to App.xcodeproj) owns resolution when present.
-    let parent = Path.dirname(xcodeproj)
-    let own = Path.basename(xcodeproj).replacingOccurrences(of: ".xcodeproj", with: "") + ".xcworkspace"
-    guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent) else { return nil }
-    let workspaces = names.filter { $0.hasSuffix(".xcworkspace") }.sorted { ($0 == own ? 0 : 1) < ($1 == own ? 0 : 1) }
-    for ws in workspaces {
-        let p = Path.join(Path.join(parent, ws), swiftpmResolved)
+    for ws in siblings {
+        let p = Path.join(ws, swiftpmResolved)
         if Path.exists(p) { return p }
     }
     return nil
+}
+
+/// Whether a workspace's `contents.xcworkspacedata` has a file reference to `xcodeproj`
+/// (`location = "group:App.xcodeproj"`, `container:…` or `absolute:…`).
+func workspaceReferences(_ workspace: String, _ xcodeproj: String) -> Bool {
+    guard let data = FileManager.default.contents(atPath: Path.join(workspace, "contents.xcworkspacedata")) else {
+        return false
+    }
+    let xml = String(decoding: data, as: UTF8.self)
+    let rel = Path.relative(Path.dirname(workspace), xcodeproj)
+    return xml.contains("group:\(rel)\"") || xml.contains("container:\(rel)\"") || xml.contains("absolute:\(xcodeproj)\"")
 }
 
 public func readResolved(_ path: String?) -> [String: Pin] {

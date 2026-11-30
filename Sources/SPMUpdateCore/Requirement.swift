@@ -116,25 +116,51 @@ public func nameFromUrl(_ url: String) -> String {
     return last.isEmpty ? url : String(last)
 }
 
-/// SwiftPM's package identity for a source-control URL.
+/// SwiftPM's package identity (`PackageIdentityParser`): the last `/`-separated component after dropping
+/// one trailing `/`, without a (case-sensitive) `.git` suffix, lowercased. Host, owner and scheme don't count.
 public func identityFromUrl(_ url: String) -> String {
-    nameFromUrl(url).lowercased()
+    var s = Substring(url)
+    if s.last == "/" { s = s.dropLast() }
+    if let slash = s.lastIndex(of: "/") { s = s[s.index(after: slash)...] }
+    if s.hasSuffix(".git") { s = s.dropLast(4) }
+    return s.lowercased()
 }
 
-/// Normalized URL for comparisons (scheme-less, no user, no `.git`, lowercase).
+/// SwiftPM's canonical package location (`CanonicalPackageLocation`), used to compare URLs: lowercased, without
+/// scheme, user, port, query, fragment or `.git`, scp-style `host:path` as `host/path`, empty components dropped,
+/// components percent-decoded. `https://github.com/Apple/swift-log.git` and `git@github.com:apple/swift-log` match.
 public func canonicalUrl(_ url: String) -> String {
-    var s = Substring(url.lowercased())
-    while let c = s.first, c.isWhitespace { s = s.dropFirst() }
-    while let c = s.last, c.isWhitespace { s = s.dropLast() }
-    if let r = s.range(of: "://"), s[..<r.lowerBound].allSatisfy({ $0.isASCIILetter || $0 == "+" }), !s[..<r.lowerBound].isEmpty {
+    var s = Substring(url.trimmingCharacters(in: .whitespaces).precomposedStringWithCanonicalMapping.lowercased())
+    var scheme: Substring?
+    if let r = s.range(of: "://"), let first = s.first, first.isASCIILetter,
+       s[..<r.lowerBound].allSatisfy({ $0.isASCIILetter || $0.isASCIIDigit || $0 == "+" || $0 == "-" || $0 == "." }) {
+        scheme = s[..<r.lowerBound]
         s = s[r.upperBound...]
     }
-    if let at = s.firstIndex(of: "@"), !s[..<at].contains("/"), at != s.startIndex {
-        s = s[s.index(after: at)...]
+    func hostEnd(_ s: Substring) -> Substring.Index { s.firstIndex(of: "/") ?? s.endIndex }
+    var out: String
+    if let at = s[..<hostEnd(s)].firstIndex(of: "@") {
+        let user = s[..<at]
+        out = String(s[s.index(after: at)...]).replacingOccurrences(of: "/~/", with: "/~\(user)/")
+        if scheme == nil, user == "git" { scheme = "ssh" }
+    } else {
+        out = String(s)
     }
-    var out = String(s)
-    if let colon = out.firstIndex(of: ":") { out.replaceSubrange(colon...colon, with: "/") }
-    while out.hasSuffix("/") { out.removeLast() }
-    if out.hasSuffix(".git") { out.removeLast(4) }
-    return out
+    // Port: `:digits` before the first `/`.
+    if let colon = out[..<hostEnd(Substring(out))].firstIndex(of: ":") {
+        let rest = out[out.index(after: colon)...]
+        let digits = rest.prefix { $0.isASCIIDigit }
+        if !digits.isEmpty, rest.dropFirst(digits.count).first.map({ $0 == "/" }) ?? true {
+            out.removeSubrange(colon..<digits.endIndex)
+        }
+    }
+    if let hash = out.firstIndex(of: "#") { out = String(out[..<hash]) }
+    if let q = out.firstIndex(of: "?") { out = String(out[..<q]) }
+    if scheme == nil || scheme == "ssh", let colon = out[..<hostEnd(Substring(out))].firstIndex(of: ":") {
+        out.replaceSubrange(colon...colon, with: "/")
+    }
+    var parts = out.split(separator: "/").map { $0.removingPercentEncoding ?? String($0) }
+    if let last = parts.last, last.hasSuffix(".git") { parts[parts.count - 1] = String(last.dropLast(4)) }
+    let joined = parts.joined(separator: "/")
+    return scheme == "file" || url.hasPrefix("/") ? "/" + joined : joined
 }

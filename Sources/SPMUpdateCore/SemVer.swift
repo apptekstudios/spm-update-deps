@@ -15,18 +15,20 @@ public struct SemVer: Comparable, Hashable, CustomStringConvertible, Sendable {
         self.prerelease = prerelease
     }
 
-    /// Strict SemVer 2.0 parsing (no leading zeros, no `v` prefix).
+    /// Parses `major.minor.patch[-prerelease][+build]` with no `v` prefix and no leading zeros in the core.
+    /// Prerelease and build identifiers follow SwiftPM (swift-tools-support-core), which is looser than
+    /// SemVer 2.0: `[A-Za-z0-9-]*`, so `rc.01` and empty identifiers are accepted.
     public init?(strict text: String) {
         var s = Substring(text)
         if let plus = s.firstIndex(of: "+") {
             let build = s[s.index(after: plus)...]
-            guard !build.isEmpty, build.split(separator: ".", omittingEmptySubsequences: false).allSatisfy(Self.isBuildIdentifier) else { return nil }
+            guard build.split(separator: ".", omittingEmptySubsequences: false).allSatisfy(Self.isIdentifier) else { return nil }
             s = s[..<plus]
         }
         var pre: [String] = []
         if let dash = s.firstIndex(of: "-") {
             let ids = s[s.index(after: dash)...].split(separator: ".", omittingEmptySubsequences: false)
-            guard !ids.isEmpty, ids.allSatisfy(Self.isPrereleaseIdentifier) else { return nil }
+            guard ids.allSatisfy(Self.isIdentifier) else { return nil }
             pre = ids.map(String.init)
             s = s[..<dash]
         }
@@ -70,14 +72,8 @@ public struct SemVer: Comparable, Hashable, CustomStringConvertible, Sendable {
         return Int(s)
     }
 
-    private static func isPrereleaseIdentifier(_ s: Substring) -> Bool {
-        guard !s.isEmpty, s.allSatisfy({ $0.isASCIIDigit || $0.isASCIILetter || $0 == "-" }) else { return false }
-        if s.allSatisfy(\.isASCIIDigit) { return s == "0" || s.first != "0" }
-        return true
-    }
-
-    private static func isBuildIdentifier(_ s: Substring) -> Bool {
-        !s.isEmpty && s.allSatisfy { $0.isASCIIDigit || $0.isASCIILetter || $0 == "-" }
+    private static func isIdentifier(_ s: Substring) -> Bool {
+        s.allSatisfy { $0.isASCIIDigit || $0.isASCIILetter || $0 == "-" }
     }
 }
 
@@ -96,7 +92,7 @@ public func normalizeVersion(_ raw: String) -> String? {
 public func parseVersion(_ raw: String) -> SemVer? {
     var s = Substring(raw.trimmingCharacters(in: .whitespaces))
     if s.first == "v" { s = s.dropFirst() }
-    // Numeric core, then an optional `-prerelease` / `+build` suffix validated strictly.
+    // Numeric core (leading zeros allowed, as in SwiftPM tags), then an optional `-prerelease` / `+build` suffix.
     var nums: [Int] = []
     var i = s.startIndex
     while nums.count < 3 {

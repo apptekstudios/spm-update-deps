@@ -86,6 +86,16 @@ Next steps:
 
 Options: `--outdated` (only the rows that need attention), `--versions[=N]` (list newer versions), `--urls`, `--include-prerelease`, `--fail-on-outdated` (exit 2, for CI), `--jobs N` (parallel lookups, default 16).
 
+Versions follow SwiftPM's rules:
+
+- **Tags:** `1.2.3`, `v1.2.3` and `1.2` (read as `1.2.0`) count; `V1.2.3`, `1` and prefixed tags such as `release/1.0` don't.
+- **Swift-specific tags:** if a repository has tags for your Swift version (`1.2.0@swift-6`, `@swift-6.0` or `@swift-6.0.3`), only those count, as in SwiftPM. The version comes from `swift --version`, which runs only when such tags exist. `SPM_UPDATE_SWIFT_VERSION=6.0` overrides it.
+- **Prereleases in ranges:** a prerelease is in range only when the requirement itself names a prerelease, so `2.0.0-beta` is never inside `..<2.0.0`.
+- **Unresolvable requirements:** a requirement that no tag satisfies, or a repository with no version tags, is shown as an error, because SwiftPM can't resolve it either.
+- **Which Package.resolved:** for an `.xcodeproj` that a workspace references (`App.xcworkspace` next to it, or one folder up), the workspace's `Package.resolved` is used, since that is the one Xcode updates when the workspace is open. Otherwise the project's own file is used.
+- **Old manifests:** `exact:` needs tools version 5.6, so older manifests get `.exact("1.2.3")` instead.
+- **Not checked:** the tool reads tags only. A tag whose `Package.swift` needs a newer Swift than yours is still listed.
+
 ### Interactive
 
 ```bash

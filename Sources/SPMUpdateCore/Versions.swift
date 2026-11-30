@@ -7,14 +7,71 @@ public enum TagResult: Sendable, Equatable {
 
 /// Extracts SwiftPM-compatible versions from tag refs (`<oid> refs/tags/<name>`, tab or space separated),
 /// newest first, without duplicates.
-public func versionsFromRefs<S: Sequence>(_ refs: S) -> [SemVer] where S.Element: StringProtocol {
-    var out = Set<SemVer>()
+///
+/// Swift-version-specific tags (`1.2.0@swift-5`) follow SwiftPM: when any tag carries the `@swift-X.Y.Z`,
+/// `@swift-X.Y` or `@swift-X` marker of `swiftVersion` (the user's toolchain), only those tags count; tags marked
+/// for other Swift versions never count. Without a known `swiftVersion`, marked tags are ignored.
+public func versionsFromRefs<S: Sequence>(_ refs: S, swiftVersion: SemVer? = nil) -> [SemVer] where S.Element: StringProtocol {
+    let markers = swiftVersion.map { v in
+        ["@swift-\(v.major).\(v.minor).\(v.patch)", "@swift-\(v.major).\(v.minor)", "@swift-\(v.major)"]
+    } ?? []
+    var plain = Set<SemVer>(), specific = Set<SemVer>()
     for line in refs {
         let fields = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
         guard fields.count >= 2, fields[1].hasPrefix("refs/tags/"), !fields[1].hasSuffix("^{}") else { continue }
-        if let v = parseVersion(String(fields[1].dropFirst("refs/tags/".count))) { out.insert(v) }
+        let tag = fields[1].dropFirst("refs/tags/".count)
+        if let marker = markers.first(where: { tag.hasSuffix($0) }) {
+            if let v = parseVersion(String(tag.dropLast(marker.count))) { specific.insert(v) }
+        } else if let v = parseVersion(String(tag)) {
+            plain.insert(v)
+        }
     }
-    return out.sorted(by: >)
+    return (specific.isEmpty ? plain : specific).sorted(by: >)
+}
+
+/// Whether any ref is a Swift-version-specific tag, so the toolchain version matters.
+func hasSwiftSpecificTags<S: Sequence>(_ refs: S) -> Bool where S.Element: StringProtocol {
+    refs.contains { $0.contains("@swift-") }
+}
+
+/// `Apple Swift version 6.0.3 (…)` / `Swift version 6.1 (swift-6.1-RELEASE)` → 6.0.3 / 6.1.0.
+public func parseSwiftVersion(_ text: String) -> SemVer? {
+    let digits: Substring
+    if let r = text.range(of: "Swift version ") {
+        digits = text[r.upperBound...].prefix { $0.isASCIIDigit || $0 == "." }
+    } else {
+        digits = Substring(text.trimmingCharacters(in: .whitespaces)).prefix { $0.isASCIIDigit || $0 == "." }
+    }
+    let n = digits.split(separator: ".").compactMap { Int($0) }
+    guard let major = n.first else { return nil }
+    return SemVer(major, n.count > 1 ? n[1] : 0, n.count > 2 ? n[2] : 0)
+}
+
+/// The local toolchain's Swift version (`SPM_UPDATE_SWIFT_VERSION` overrides), looked up at most once and only
+/// when a repository has `@swift-` tags.
+private actor SwiftVersionProbe {
+    static let shared = SwiftVersionProbe()
+    private var task: Task<SemVer?, Never>?
+
+    func get() async -> SemVer? {
+        if let task { return await task.value }
+        let t = Task<SemVer?, Never> {
+            if let env = ProcessInfo.processInfo.environment["SPM_UPDATE_SWIFT_VERSION"], !env.isEmpty {
+                return parseSwiftVersion(env)
+            }
+            let r = await runProcess(["swift", "--version"], timeout: 15)
+            guard r.status == 0, !r.timedOut else { return nil }
+            return parseSwiftVersion(String(decoding: r.stdout + r.stderr, as: UTF8.self))
+        }
+        task = t
+        return await t.value
+    }
+}
+
+/// Tag refs from one lookup, or the reason it failed.
+enum RefListing {
+    case refs([String])
+    case error(String)
 }
 
 /// Extracts versions from `git ls-remote --tags` output.
@@ -57,7 +114,7 @@ public func parseLsRefsResponse(_ body: Data) -> [String]? {
 }
 
 private enum HTTPOutcome {
-    case done(TagResult)
+    case done(RefListing)
     case fallback(String)
 }
 
@@ -81,7 +138,7 @@ private func uploadPackURL(_ url: String) -> String {
 private func interpret(status: Int, contentType: String, body: Data) -> HTTPOutcome {
     guard status == 200, contentType.contains("git-upload-pack-result") else { return .fallback("http \(status)") }
     guard let refs = parseLsRefsResponse(body) else { return .fallback("unexpected response") }
-    return .done(.versions(versionsFromRefs(refs)))
+    return .done(.refs(refs))
 }
 
 #if canImport(FoundationNetworking)
@@ -193,7 +250,7 @@ private func summarizeGitError(_ stderr: String, _ code: Int32) -> String {
 }
 
 /// Runs `git ls-remote --tags --refs` without ever prompting, killing it after `timeout` seconds.
-func gitLsRemote(_ url: String, timeout: Double) async -> TagResult {
+func gitLsRemote(_ url: String, timeout: Double) async -> RefListing {
     var env = ["GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"]
     // Never block on SSH passphrase/host-key prompts.
     if ProcessInfo.processInfo.environment["GIT_SSH_COMMAND"] == nil { env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes" }
@@ -201,7 +258,7 @@ func gitLsRemote(_ url: String, timeout: Double) async -> TagResult {
     if r.timedOut { return .error("timed out after \(formatSeconds(timeout))s") }
     if r.status == 127, r.stdout.isEmpty { return .error("can't run git") }
     if r.status != 0 { return .error(summarizeGitError(String(decoding: r.stderr, as: UTF8.self), r.status)) }
-    return .versions(parseLsRemote(String(decoding: r.stdout, as: UTF8.self)))
+    return .refs(String(decoding: r.stdout, as: UTF8.self).split(separator: "\n").map(String.init))
 }
 
 // MARK: - Fetchers
@@ -222,10 +279,17 @@ public struct LiveTagFetcher: TagFetcher {
 
     public func fetch(_ url: String) async -> TagResult {
         let lower = url.lowercased()
+        var listing: RefListing?
         if !gitOnly, lower.hasPrefix("https://") || lower.hasPrefix("http://") {
-            if case let .done(result) = await httpLsRefs(url, timeout: timeout) { return result }
+            if case let .done(result) = await httpLsRefs(url, timeout: timeout) { listing = result }
         }
-        return await gitLsRemote(url, timeout: timeout)
+        if listing == nil { listing = await gitLsRemote(url, timeout: timeout) }
+        switch listing! {
+        case let .error(e): return .error(e)
+        case let .refs(refs):
+            let swift = hasSwiftSpecificTags(refs) ? await SwiftVersionProbe.shared.get() : nil
+            return .versions(versionsFromRefs(refs, swiftVersion: swift))
+        }
     }
 }
 
@@ -343,6 +407,7 @@ public func analyze(_ dep: Dependency, pin: Pin?, tags: TagResult?, includePrere
     if dep.source == .registry { a.status = .registry; a.err = "registry packages are not supported"; return a }
     let resolved = pin?.version.flatMap(parseVersion)
     a.resolved = resolved?.description
+    if dep.url == nil, dep.fetchUrl == nil { a.status = .error; a.err = "url is not a string literal"; return a }
     guard let tags else { a.status = .error; a.err = "not fetched"; return a }
     guard case let .versions(all) = tags else {
         if case let .error(e) = tags { a.err = e }
@@ -392,6 +457,11 @@ public func analyze(_ dep: Dependency, pin: Pin?, tags: TagResult?, includePrere
     a.major = major?.description
     a.inRange = sameMajor.map { satisfies(dep.req, $0) }
     a.newer = newer.map(\.description)
+    // SwiftPM can't resolve a requirement no tag satisfies (a floor above every release, a deleted tag).
+    if !all.contains(where: { satisfies(dep.req, $0) }) {
+        a.status = .error
+        a.err = all.isEmpty ? "no version tags" : "no version matches \(formatRequirement(dep.req))"
+    }
     return a
 }
 
