@@ -15,7 +15,7 @@ projects (`.xcodeproj`). It works well for people at a terminal and for coding a
 - **Requirement kinds are preserved:** an exact pin stays exact, a range stays a range, and branch/revision pins are never changed without an explicit version.
 - **Output formats:** a colored table and interactive mode for people; compact TSV and JSON for agents and scripts.
 - **Fast lookups:** tags come from a single HTTP request per repository (git protocol v2), 16 in parallel. `git ls-remote` is the fallback for SSH and private repositories, so your credentials still work. Lookups never hang on prompts and are cached for 10 minutes. A 146-manifest repo with 210 dependencies checks in about a second, and cached runs take tens of milliseconds.
-- **Prerelease aware:** if you're on a beta or rc (`from: "5.0.0-beta"`) and the release is out, it's flagged so you move to the real release.
+- **Prerelease aware:** if you're on a beta or rc (`from: "5.0.0-beta"`) and the release is out, it's flagged so you move to the real release. A release older than the version you already resolved (say 2.0.0 when you're on 2.1.0-beta.1) is never offered.
 
 ## Installation
 
@@ -92,7 +92,8 @@ Versions follow SwiftPM's rules:
 - **Swift-specific tags:** if a repository has tags for your Swift version (`1.2.0@swift-6`, `@swift-6.0` or `@swift-6.0.3`), only those count, as in SwiftPM. The version comes from `swift --version`, which runs only when such tags exist. `SPM_UPDATE_SWIFT_VERSION=6.0` overrides it.
 - **Prereleases in ranges:** a prerelease is in range only when the requirement itself names a prerelease, so `2.0.0-beta` is never inside `..<2.0.0`.
 - **Unresolvable requirements:** a requirement that no tag satisfies, or a repository with no version tags, is shown as an error, because SwiftPM can't resolve it either.
-- **Which Package.resolved:** for an `.xcodeproj` that a workspace references (`App.xcworkspace` next to it, or one folder up), the workspace's `Package.resolved` is used, since that is the one Xcode updates when the workspace is open. Otherwise the project's own file is used.
+- **Which Package.resolved:** for an `.xcodeproj` that a workspace references (`App.xcworkspace` next to it, or one folder up), the workspace's `Package.resolved` is used, since that is the one Xcode updates when the workspace is open. Otherwise the project's own file is used. This assumes the workspace is what your team opens: Xcode reads and writes only the opened container's file, so `xcodebuild -project` builds use the project's own copy and ignore the workspace's.
+- **Version literals:** the version strings written in `Package.swift` need three parts and no prefix, even though tags may be `v1.2.3` or `1.2`. `from: "1.2"` or `exact: "v1.2.3"` stops the manifest from loading, so it shows as `error: invalid version "1.2" (Package.swift needs 1.2.0)`. Fix it with an explicit version, for example `apply Pkg@1.2.0`. Xcode accepts `1.2` in a `.pbxproj`, so there it is read as `1.2.0`.
 - **Old manifests:** `exact:` needs tools version 5.6, so older manifests get `.exact("1.2.3")` instead.
 - **Not checked:** the tool reads tags only. A tag whose `Package.swift` needs a newer Swift than yours is still listed.
 

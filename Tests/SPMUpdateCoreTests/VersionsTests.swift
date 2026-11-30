@@ -157,6 +157,86 @@ final class AnalyzeTests: XCTestCase {
         let a = analyze(dep(.version(.upToNextMajor, "1.0.0")), pin: nil, tags: tags)
         XCTAssertEqual([targetVersion(a, .patch), targetVersion(a, .minor), targetVersion(a, .major)], ["1.0.1", "1.2.3", "2.1.0"])
     }
+
+    // Tags from the Xcode 27.2 check: `^2.0.0-beta.1` resolves to 2.1.0-beta.1 there and in SwiftPM.
+    private static let betaTags = versions(["2.1.0-beta.1", "2.0.0", "2.0.0-beta.2", "2.0.0-beta.1", "1.5.0", "1.0.0"])
+
+    func testNeverOffersAVersionBelowTheResolvedPrerelease() {
+        let a = analyze(dep(.version(.upToNextMajor, "2.0.0-beta.1")), pin: Pin(version: "2.1.0-beta.1"), tags: Self.betaTags)
+        XCTAssertEqual(a.status, .upToDate)
+        XCTAssertEqual(a.baseline, "2.1.0-beta.1")
+        XCTAssertNil(a.patch)
+        XCTAssertNil(targetVersion(a, .major))
+    }
+
+    func testRangeWithPrereleaseFloorResolvedAboveRelease() {
+        // What `apply Lib@2.0.0-beta.1` writes for a `1.0.0..<2.0.0` range.
+        let a = analyze(dep(.range(lower: "2.0.0-beta.1", upper: "3.0.0", closed: false)), pin: Pin(version: "2.1.0-beta.1"),
+                        tags: Self.betaTags)
+        XCTAssertEqual(a.status, .upToDate)
+        XCTAssertEqual(a.newer, [])
+    }
+
+    func testPrereleaseFloorWithoutUsablePinStillMovesToRelease() {
+        // A stale pin (1.5.0 is outside the requirement) or none: compare from the beta floor.
+        for pin in [nil, Pin(version: "1.5.0")] {
+            let a = analyze(dep(.version(.upToNextMajor, "2.0.0-beta.1")), pin: pin, tags: Self.betaTags)
+            XCTAssertEqual(a.baseline, "2.0.0-beta.1")
+            XCTAssertEqual(a.patch, "2.0.0")
+            XCTAssertEqual(a.update, .patch)
+        }
+    }
+
+    func testPrereleaseFloorSkipsReleasesBelowResolved() {
+        let a = analyze(dep(.version(.upToNextMajor, "2.0.0-beta.1")), pin: Pin(version: "2.1.0"),
+                        tags: versions(["2.1.0", "2.0.0", "2.0.0-beta.1"]))
+        XCTAssertEqual(a.baseline, "2.0.0-beta.1")
+        XCTAssertNil(a.patch) // 2.0.0 would be a downgrade
+        XCTAssertEqual(a.minor, "2.1.0")
+        XCTAssertEqual(targetVersion(a, .patch), nil)
+        XCTAssertEqual(targetVersion(a, .minor), "2.1.0")
+    }
+}
+
+final class PackageSwiftVersionTests: XCTestCase {
+    func testPackageSwiftNeedsThreePartVersionsWithoutPrefix() {
+        XCTAssertEqual(packageSwiftVersionProblem(.version(.upToNextMajor, "1.0")), #"invalid version "1.0" (Package.swift needs 1.0.0)"#)
+        XCTAssertEqual(packageSwiftVersionProblem(.version(.exact, "v1.5.0")), #"invalid version "v1.5.0" (Package.swift needs 1.5.0)"#)
+        XCTAssertEqual(packageSwiftVersionProblem(.range(lower: "1.0.0", upper: "2.0", closed: false)),
+                       #"invalid version "2.0" (Package.swift needs 2.0.0)"#)
+        XCTAssertEqual(packageSwiftVersionProblem(.version(.upToNextMajor, "1.0-beta")),
+                       #"invalid version "1.0-beta" (Package.swift needs 1.0.0-beta)"#)
+        XCTAssertEqual(packageSwiftVersionProblem(.version(.exact, "latest")), #"invalid version "latest""#)
+        // Version(string:) accepts these, so they are not reported.
+        for ok in ["1.0.0", "01.0.0", "1.0.0+build", "1.0.0-", "2.0.0-beta.1"] {
+            XCTAssertNil(packageSwiftVersionProblem(.version(.upToNextMajor, ok)), ok)
+        }
+        XCTAssertNil(packageSwiftVersionProblem(.branch("1.0")))
+    }
+
+    func testOnlyPackageSwiftRequirementsAreReported() {
+        var d = dep(.version(.upToNextMajor, "1.0"))
+        d.handle = .packageSwift(start: 0, end: 0, style: .label)
+        let a = analyze(d, pin: nil, tags: tags)
+        XCTAssertEqual(a.status, .error)
+        XCTAssertEqual(a.err, #"invalid version "1.0" (Package.swift needs 1.0.0)"#)
+        XCTAssertFalse(a.all.isEmpty)
+        // Xcode accepts two-part versions in a pbxproj (checked with Xcode 27.2), so those stay lenient.
+        d.handle = .xcode(id: "X")
+        XCTAssertEqual(analyze(d, pin: nil, tags: tags).status, .outdated)
+    }
+
+    func testExplicitVersionStillRewritesAnInvalidOne() {
+        var d = dep(.version(.upToNextMajor, "1.0"), name: "Foo")
+        d.handle = .packageSwift(start: 0, end: 0, style: .label)
+        let c = [CheckedDep(m: 0, dep: d, a: analyze(d, pin: nil, tags: tags))]
+        let m = [Manifest(path: "/x/Package.swift", label: "Package.swift", type: .package, resolvedPath: nil, deps: [d])]
+        let ok = planDecisions(c, m, [try! parseDecisionArg("Foo@1.2.3")], force: false)
+        XCTAssertEqual(ok.errors, [])
+        XCTAssertEqual(ok.changes.map { formatRequirement($0.to) }, ["^1.2.3"])
+        let level = planDecisions(c, m, [try! parseDecisionArg("Foo@minor")], force: false)
+        XCTAssertEqual(level.errors, [#"Foo: can't resolve 'minor': invalid version "1.0" (Package.swift needs 1.0.0)"#])
+    }
 }
 
 final class RequirementTests: XCTestCase {

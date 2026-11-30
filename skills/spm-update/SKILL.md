@@ -37,7 +37,10 @@ Check for it with `spm-update --version`. If it is missing, install it, asking t
    - `status`: `major|minor|patch` (the largest step available), `ok`, `pinned` (branch or
      revision; `major` then shows the newest release), `local`, or `error: <why>`.
    - A `req` still on a beta/rc (`^5.0.0-beta`) whose release is out shows as outdated, with
-     the release in `patch`/`minor`/`major`. Moving to it is normally the right call.
+     the release in `patch`/`minor`/`major`. Moving to it is normally the right call. A version
+     below the resolved one is never offered.
+   - `error: invalid version "1.0" (Package.swift needs 1.0.0)`: SwiftPM can't load that
+     manifest (`v`/two-part spellings are fine in tags, not in manifest strings). Fix it with an explicit version (`Foo@1.0.0`); level targets refuse it.
    - Add `--urls` for repository URLs. Release notes for GitHub repos are at `<url>/releases`.
      Read them only for `major` bumps.
    - Use `--json` for structured output. Its fields: `inRange` = already allowed by `req`

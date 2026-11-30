@@ -35,6 +35,25 @@ public func requirementFloor(_ req: Requirement) -> SemVer? {
     }
 }
 
+/// Package.swift version literals go through PackageDescription's `Version(string:)`, which (unlike tag
+/// parsing and Xcode's pbxproj values) needs exactly three numeric parts and no `v` prefix: `from: "1.0"`
+/// fails with "Invalid semantic version string". Returns the error to report, or nil when SwiftPM accepts it.
+public func packageSwiftVersionProblem(_ req: Requirement) -> String? {
+    let raws: [String]
+    switch req {
+    case let .version(_, v): raws = [v]
+    case let .range(lower, upper, _): raws = [lower, upper]
+    default: return nil
+    }
+    for raw in raws {
+        let core = raw.prefix { $0 != "-" && $0 != "+" }
+        let parts = core.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 3, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isASCIIDigit) }) { continue }
+        return "invalid version \"\(raw)\"" + (parseVersion(raw).map { " (Package.swift needs \($0))" } ?? "")
+    }
+    return nil
+}
+
 /// Whether SwiftPM would accept `v` for `req`.
 public func satisfies(_ req: Requirement, _ v: SemVer) -> Bool {
     if case let .version(.exact, exact) = req { return parseVersion(exact) == v }

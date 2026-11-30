@@ -420,14 +420,20 @@ public func analyze(_ dep: Dependency, pin: Pin?, tags: TagResult?, includePrere
     switch dep.req { case .branch, .revision: pinned = true; default: pinned = false }
     // A resolved version outside the requirement means Package.resolved is stale; use the floor then.
     let floor = requirementFloor(dep.req)
+    // Never offer a target below a resolved version the requirement accepts: that would be a downgrade.
+    // Equal is allowed, so a beta floor already resolved at its release still moves the manifest off beta.
+    let usable = resolved.flatMap { satisfies(dep.req, $0) ? $0 : nil }
+    func notBelowResolved(_ v: SemVer) -> Bool { usable.map { v >= $0 } ?? true }
     // A requirement still on a prerelease (`from: "5.0.0-beta"`) whose release is out is compared from
     // that floor, even if Package.resolved already picked the release up, so the move off beta/rc is flagged.
-    // Only a release the requirement admits counts: a later major does not make the beta floor stale.
+    // Only a release the requirement admits counts: a later major does not make the beta floor stale, and
+    // neither does a release older than the resolved version (`^2.0.0-beta.1` resolved at 2.1.0-beta.1).
     let floorAwaitsRelease = floor.map { f in
-        f.isPrerelease && all.contains { !$0.isPrerelease && $0 >= f.release && satisfies(dep.req, $0) }
+        f.isPrerelease && all.contains {
+            !$0.isPrerelease && $0 >= f.release && satisfies(dep.req, $0) && notBelowResolved($0)
+        }
     } ?? false
-    let baseline: SemVer? = pinned ? nil
-        : (!floorAwaitsRelease && resolved.map { satisfies(dep.req, $0) } == true) ? resolved : floor
+    let baseline: SemVer? = pinned ? nil : (!floorAwaitsRelease && usable != nil) ? usable : floor
     // Prereleases are opt-in, except that a prerelease baseline (`from: "5.0.0-beta"`) opts into later
     // prereleases of that same version. SwiftPM admits every prerelease in range once a bound is a
     // prerelease; this is deliberately narrower so a beta floor doesn't surface every later beta.
@@ -444,11 +450,11 @@ public func analyze(_ dep: Dependency, pin: Pin?, tags: TagResult?, includePrere
         if !pinned { a.err = "requirement uses a variable or unsupported syntax" }
         return a
     }
-    let newer = candidates.filter { $0 > b } // newest first
+    let newer = candidates.filter { $0 > b && notBelowResolved($0) } // newest first
     let patch = newer.first { $0.major == b.major && $0.minor == b.minor }
     let sameMajor = newer.first { $0.major == b.major }
     let minor = sameMajor.flatMap { $0.minor > b.minor ? $0 : nil }
-    let major = latest.flatMap { $0.major > b.major ? $0 : nil }
+    let major = newer.first.flatMap { $0.major > b.major ? $0 : nil }
     a.update = major != nil ? .major : minor != nil ? .minor : patch != nil ? .patch : .none
     a.status = a.update == .none ? .upToDate : .outdated
     a.baseline = b.description
@@ -461,6 +467,12 @@ public func analyze(_ dep: Dependency, pin: Pin?, tags: TagResult?, includePrere
     if !all.contains(where: { satisfies(dep.req, $0) }) {
         a.status = .error
         a.err = all.isEmpty ? "no version tags" : "no version matches \(formatRequirement(dep.req))"
+    }
+    // Package.swift can't even be evaluated with `from: "1.0"`; the pbxproj accepts it, so only flag manifests.
+    // An explicit `apply Pkg@<version>` still rewrites it: `a.all` is kept for validating the target.
+    if case .packageSwift = dep.handle, let problem = packageSwiftVersionProblem(dep.req) {
+        a.status = .error
+        a.err = problem
     }
     return a
 }
