@@ -198,10 +198,15 @@ public func parseXcodeProject(_ text: String) -> [Dependency] {
     return deps.sorted { collationLess($0.name, $1.name) }
 }
 
-/// Quotes values the way Xcode does: bare words for [A-Za-z0-9_$/:.], quoted otherwise.
+/// Quotes values the way Xcode does: bare words for [A-Za-z0-9_$/.] (unless they contain `//` or `___`),
+/// quoted otherwise.
 func pbxValue(_ value: String) -> String {
+    let bare = !value.isEmpty && value.utf8.allSatisfy { isPbxBareByte($0) && $0 != UInt8(ascii: ":") }
+        && !value.contains("//") && !value.contains("___")
+    if bare { return value }
     let escaped = value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-    return !escaped.isEmpty && escaped.utf8.allSatisfy(isPbxBareByte) ? escaped : "\"\(escaped)\""
+        .replacingOccurrences(of: "\t", with: "\\t").replacingOccurrences(of: "\n", with: "\\n")
+    return "\"\(escaped)\""
 }
 
 public struct XcodeEdit {

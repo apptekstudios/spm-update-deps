@@ -149,12 +149,15 @@ private func resolveOne(_ index: Int, _ c: CheckedDep, _ d: Decision, force: Boo
             return .error("\(name): pinned to \(formatRequirement(dep.req)); give an explicit version, e.g. \(name)@\(a.latest ?? "1.0.0")")
         }
         let level: Level = target == "latest" ? .major : Level(rawValue: target)!
-        version = (targetVersion(a, level) ?? a.baseline).flatMap { SemVer(strict: $0) }
+        guard let t = targetVersion(a, level).flatMap({ SemVer(strict: $0) }) else {
+            return .skip(Skip(m: m, name: name, reason: "unchanged"))
+        }
+        version = t
     } else {
         guard let v = parseVersion(d.target) else { return .error("\(name): invalid version '\(d.target)'") }
         version = v
         if !force {
-            if a.status == .error {
+            if a.status == .error, a.all.isEmpty {
                 return .error("\(name): can't verify \(v) exists (\(a.err ?? "")); pass --force to write anyway")
             }
             if !a.all.contains(v) {
@@ -230,9 +233,9 @@ public func planBulk(_ checked: [CheckedDep], level: Level, only: Set<String>, s
             plan.skipped.append(Skip(m: m, name: dep.name, reason: "unsupported requirement '\(formatRequirement(dep.req))'"))
             continue
         }
-        guard let version = (targetVersion(a, level) ?? a.baseline).flatMap({ SemVer(strict: $0) }) else { continue }
-        let to = bumpRequirement(dep.req, version)
-        if !sameRequirement(dep.req, to) {
+        // Nothing newer at this level: leave the requirement alone (don't just raise the floor).
+        let to = targetVersion(a, level).flatMap { SemVer(strict: $0) }.map { bumpRequirement(dep.req, $0) }
+        if let to, !sameRequirement(dep.req, to) {
             plan.changes.append(Change(c: i, m: m, name: dep.name, from: dep.req, to: to))
         } else if level != .major, let major = a.major {
             plan.skipped.append(Skip(m: m, name: dep.name, reason: "major \(major) available (use \(dep.name)@major)"))

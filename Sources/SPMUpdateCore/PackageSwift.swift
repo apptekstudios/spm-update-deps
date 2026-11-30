@@ -245,13 +245,29 @@ private func collapseEnds(_ s: String) -> String {
     return String(sub)
 }
 
+/// The `// swift-tools-version:X.Y[.Z]` a manifest declares on its first line, as (major, minor).
+public func manifestToolsVersion(_ text: String) -> (Int, Int)? {
+    guard let line = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first,
+          let r = line.range(of: "swift-tools-version", options: .caseInsensitive) else { return nil }
+    var rest = line[r.upperBound...].drop { $0 == " " || $0 == "\t" }
+    guard rest.first == ":" else { return nil }
+    rest = rest.dropFirst().drop { $0 == " " || $0 == "\t" }
+    let nums = rest.prefix { $0.isASCIIDigit || $0 == "." }.split(separator: ".").compactMap { Int($0) }
+    guard let major = nums.first else { return nil }
+    return (major, nums.count > 1 ? nums[1] : 0)
+}
+
 /// Renders a requirement argument, keeping `style` when the kind is unchanged.
-public func renderRequirementArg(_ req: Requirement, style: ReqStyle, previous: Requirement) -> String {
+/// `exact:` needs tools version 5.6; older manifests get the `.exact("…")` form.
+public func renderRequirementArg(_ req: Requirement, style: ReqStyle, previous: Requirement,
+                                 toolsVersion: (Int, Int)? = nil) -> String {
     let keep = req.kindTag == previous.kindTag && style == .method
     switch req {
     case let .version(.upToNextMajor, v): return keep ? ".upToNextMajor(from: \"\(v)\")" : "from: \"\(v)\""
     case let .version(.upToNextMinor, v): return ".upToNextMinor(from: \"\(v)\")"
-    case let .version(.exact, v): return keep ? ".exact(\"\(v)\")" : "exact: \"\(v)\""
+    case let .version(.exact, v):
+        let legacy = toolsVersion.map { $0 < (5, 6) } ?? false
+        return keep || legacy ? ".exact(\"\(v)\")" : "exact: \"\(v)\""
     case let .range(lo, hi, closed): return "\"\(lo)\"\(closed ? "..." : "..<")\"\(hi)\""
     case let .branch(r): return keep ? ".branch(\"\(r)\")" : "branch: \"\(r)\""
     case let .revision(r): return keep ? ".revision(\"\(r)\")" : "revision: \"\(r)\""
@@ -305,10 +321,17 @@ private func depFromArgs(_ args: [Arg]) -> Dependency? {
     }
 
     let urlIdx = index("url")
-    guard let keyIdx = urlIdx ?? index("id"), let key = stringLiteral(argValue(args[keyIdx])) else { return nil }
+    guard let keyIdx = urlIdx ?? index("id") else { return nil }
     let reqArg = keyIdx + 1 < args.count ? args[keyIdx + 1] : nil
     let (req, style) = reqArg.map { parseRequirementArg($0.text) } ?? (.unknown(""), .label)
     let handle: Handle = reqArg.map { .packageSwift(start: $0.start, end: $0.end, style: style) } ?? .none
+    guard let key = stringLiteral(argValue(args[keyIdx])) else {
+        // `url: baseURL + "/Foo.git"` and the like: listed (as an error) rather than silently dropped.
+        guard urlIdx != nil else { return nil }
+        let expr = collapseWhitespace(argValue(args[keyIdx]))
+        return Dependency(name: explicitName ?? expr, identity: (explicitName ?? expr).lowercased(), source: .remote,
+                          url: nil, fetchUrl: nil, req: req, handle: handle)
+    }
 
     guard urlIdx != nil else {
         // Registry dependency: `.package(id: "scope.name", from: "1.0.0")`
@@ -374,10 +397,11 @@ private func swapLiterals(_ arg: Bytes, prev: Requirement, next: Requirement) ->
 /// Applies requirement edits, touching only each requirement argument's text.
 public func editPackageSwift(_ text: String, _ edits: [PackageSwiftEdit]) -> String {
     var out = Bytes(text.utf8)
+    let tools = manifestToolsVersion(text)
     for e in edits.sorted(by: { $0.start > $1.start }) {
         let original = Array(out[e.start..<e.end])
         let replacement = swapLiterals(original, prev: e.prev, next: e.next)
-            ?? Bytes(renderRequirementArg(e.next, style: e.style, previous: e.prev).utf8)
+            ?? Bytes(renderRequirementArg(e.next, style: e.style, previous: e.prev, toolsVersion: tools).utf8)
         out.replaceSubrange(e.start..<e.end, with: replacement)
     }
     return String(decoding: out, as: UTF8.self)

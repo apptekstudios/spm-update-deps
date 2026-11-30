@@ -152,6 +152,35 @@ final class CheckEndToEndTests: XCTestCase {
         XCTAssertEqual(r.out.components(separatedBy: "\n").last, "0\tGamma\t^3.0.0\t-\t-\t3.2.0\t-\tminor")
     }
 
+    func testPrereleaseFloorAndInvalidPackageSwiftVersions() throws {
+        let u = Env.urls
+        let dir = makeTempDir(Path.join(Env.tmp, "pre"))
+        write(Path.join(dir, "Package.swift"), """
+        let package = Package(name: "Pre", dependencies: [
+            .package(url: "\(u["Alpha"]!)", from: "2.0.0-beta.1"),
+            .package(url: "\(u["Beta"]!)", from: "1.0"),
+            .package(url: "\(u["Gamma"]!)", "v3.0.0"..<"4.0.0"),
+        ])
+
+        """)
+        // Without a pin, the beta floor is compared from 2.0.0-beta.1, so the release is offered.
+        XCTAssertEqual(try cli(["check", dir, "--tsv"]).out.components(separatedBy: "\n")[2], "0\tAlpha\t^2.0.0-beta.1\t-\t2.0.0\t-\t-\tpatch")
+        // Resolved at 2.1.0-beta.1 (what SwiftPM and Xcode pick), 2.0.0 would be a downgrade.
+        write(Path.join(dir, "Package.resolved"),
+              #"{"pins":[{"identity":"alpha","location":"\#(u["Alpha"]!)","state":{"version":"2.1.0-beta.1"}}],"version":2}"#)
+        let r = try cli(["check", dir, "--tsv"])
+        XCTAssertEqual(r.out.components(separatedBy: "\n").dropFirst(2), [
+            "0\tAlpha\t^2.0.0-beta.1\t2.1.0-beta.1\t-\t-\t-\tok",
+            "0\tBeta\t^1.0\t-\t1.0.5\t-\t-\terror: invalid version \"1.0\" (Package.swift needs 1.0.0)",
+            "0\tGamma\t>=v3.0.0 <4.0.0\t-\t-\t3.2.0\t-\terror: invalid version \"v3.0.0\" (Package.swift needs 3.0.0)",
+        ])
+        let fixed = try cli(["apply", dir, "Beta@1.0.5", "Gamma@3.2.0", "--tsv"])
+        XCTAssertEqual(fixed.code, 0, fixed.out)
+        let text = read(Path.join(dir, "Package.swift"))
+        XCTAssertTrue(text.contains(#"from: "1.0.5")"#), text)
+        XCTAssertTrue(text.contains(#""3.2.0"..<"4.0.0")"#), text)
+    }
+
     func testLargeJSONIsNotTruncatedThroughASlowPipe() throws {
         let dir = makeTempDir(Path.join(Env.tmp, "big"))
         let lines = Array(repeating: "        .package(url: \"\(Env.urls["Alpha"]!)\", from: \"1.0.0\"),", count: 600)
