@@ -90,15 +90,7 @@ func findResolvedFile(_ manifestPath: String, _ type: ManifestType) -> String? {
         return Path.exists(p) ? p : nil
     }
     let xcodeproj = Path.dirname(manifestPath)
-    let own = Path.basename(xcodeproj).replacingOccurrences(of: ".xcodeproj", with: "") + ".xcworkspace"
-    func workspaces(in dir: String) -> [String] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
-        return names.filter { $0.hasSuffix(".xcworkspace") }.sorted { ($0 == own ? 0 : 1, $0) < ($1 == own ? 0 : 1, $1) }
-            .map { Path.join(dir, $0) }
-    }
-    let parent = Path.dirname(xcodeproj)
-    let siblings = workspaces(in: parent)
-    let nearby = siblings + workspaces(in: Path.dirname(parent))
+    let (siblings, nearby) = nearbyWorkspaces(xcodeproj)
     for ws in nearby where workspaceReferences(ws, xcodeproj) {
         let p = Path.join(ws, swiftpmResolved)
         if Path.exists(p) { return p }
@@ -110,6 +102,24 @@ func findResolvedFile(_ manifestPath: String, _ type: ManifestType) -> String? {
         if Path.exists(p) { return p }
     }
     return nil
+}
+
+/// Workspaces next to `xcodeproj` (same-named first), and those plus the ones a folder up.
+private func nearbyWorkspaces(_ xcodeproj: String) -> (siblings: [String], nearby: [String]) {
+    let own = Path.basename(xcodeproj).replacingOccurrences(of: ".xcodeproj", with: "") + ".xcworkspace"
+    func workspaces(in dir: String) -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        return names.filter { $0.hasSuffix(".xcworkspace") }.sorted { ($0 == own ? 0 : 1, $0) < ($1 == own ? 0 : 1, $1) }
+            .map { Path.join(dir, $0) }
+    }
+    let parent = Path.dirname(xcodeproj)
+    let siblings = workspaces(in: parent)
+    return (siblings, siblings + workspaces(in: Path.dirname(parent)))
+}
+
+/// The workspace that builds `xcodeproj` (one that references it, next to it or a folder up), if any.
+func owningWorkspace(_ xcodeproj: String) -> String? {
+    nearbyWorkspaces(xcodeproj).nearby.first { workspaceReferences($0, xcodeproj) }
 }
 
 /// Whether a workspace's `contents.xcworkspacedata` has a file reference to `xcodeproj`
@@ -149,7 +159,9 @@ private func entries(_ dir: String) -> [(name: String, isFile: Bool, isDir: Bool
     }
 }
 
+/// Lists a folder's own manifests before those in its subfolders, so the app comes before its local packages.
 private func scanDir(_ dir: String, recursive: Bool, depth: Int, into out: inout [FoundManifest]) {
+    var subdirs: [String] = []
     for e in entries(dir) {
         let full = Path.join(dir, e.name)
         if e.isFile, e.name == "Package.swift" {
@@ -159,9 +171,10 @@ private func scanDir(_ dir: String, recursive: Bool, depth: Int, into out: inout
             if Path.exists(pbx) { out.append(FoundManifest(path: pbx, type: .xcodeproj)) }
         } else if recursive, depth < 6, e.isDir, !ignoredDirs.contains(e.name), !e.name.hasPrefix("."),
                   !e.name.hasSuffix(".xcworkspace") {
-            scanDir(full, recursive: recursive, depth: depth + 1, into: &out)
+            subdirs.append(full)
         }
     }
+    for d in subdirs { scanDir(d, recursive: recursive, depth: depth + 1, into: &out) }
 }
 
 /// Resolves the target path to a root directory and the manifest files to inspect.
@@ -183,7 +196,7 @@ func findManifestFiles(_ target: String, recursive: Bool) throws -> (root: Strin
     var files: [FoundManifest] = []
     scanDir(abs, recursive: recursive, depth: 0, into: &files)
     guard !files.isEmpty else {
-        throw UsageError("no Package.swift or .xcodeproj in \(target)\(recursive ? "" : " (try --recursive)")")
+        throw UsageError("no Package.swift or .xcodeproj in \(target)\(recursive ? "" : " (drop --shallow to search subfolders)")")
     }
     return (abs, files)
 }

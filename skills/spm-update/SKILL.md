@@ -56,10 +56,10 @@ Check for it with `spm-update --version`. If it is missing, install it, asking t
    - Many decisions: `--plan plan.json` or `--plan -` reading stdin, as
      `{"decisions":[{"package":"Foo","target":"minor","requirement":"exact"}]}`.
    - `--manifest <path>` limits the change to one manifest.
-4. **Bulk alternative:** `spm-update update <path> --level minor` takes every non-breaking
-   step and lists the majors it held back.
-5. **Re-resolve** with the command printed as `next:` (`swift package resolve` or
-   `xcodebuild -resolvePackageDependencies`), then build and test.
+4. **Bulk alternative:** `spm-update update <path>` takes every non-breaking step and lists
+   the majors it held back (`--major` to take those too).
+5. **Re-resolve:** add `--resolve` to the apply/update call, or run the command printed as
+   `next:` (`swift package resolve` or `xcodebuild -resolvePackageDependencies`). Then build and test.
 
 ## Guarantees
 - An apply is all-or-nothing: any bad decision (unknown package, missing tag, downgrade)
@@ -68,4 +68,6 @@ Check for it with `spm-update --version`. If it is missing, install it, asking t
   preserved. `Package.resolved` is never edited.
 - Non-TTY output has no colors and no prompts. Version lookups are cached for 10 minutes
   (`--no-cache` to bypass).
-- Exit codes: 0 ok, 1 error, 2 outdated (only with `--fail-on-outdated`).
+- Subfolders are searched for manifests; `--shallow` limits it to the top level.
+- Exit codes: 0 ok, 1 error, 2 outdated (only with `--fail-on-outdated`), 3 written but
+  `--resolve` failed (the `resolved` list / `error: resolving …` line says where).

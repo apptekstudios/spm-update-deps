@@ -7,7 +7,7 @@ projects (`.xcodeproj`). It works well for people at a terminal and for coding a
 
 ## Features
 
-- **Package.swift and Xcode projects:** finds every manifest in a folder, or in subfolders with `--recursive`.
+- **Package.swift and Xcode projects:** finds every manifest in a folder and its subfolders, so an app and its local packages (`Modules/*`) are checked in one run. `--shallow` looks only at the top level.
 - **Patch, minor and major steps:** every package lists the newest patch, minor and major version available. The non-breaking and breaking options are visible side by side.
 - **Resolved versions:** reads `Package.resolved`, so "outdated" is measured against the version you actually build with.
 - **Per-package decisions in one command:** `spm-update apply Alamofire@minor Kingfisher@8.1.0`, or a JSON plan file. Every decision is validated first, so a bad one means nothing is written.
@@ -57,7 +57,7 @@ swift build -c release            # .build/release/spm-update
 ```bash
 spm-update                    # current directory
 spm-update path/to/project
-spm-update -r .               # also search subfolders
+spm-update --shallow .        # don't search subfolders
 ```
 
 ```
@@ -75,7 +75,7 @@ Package.swift
 1 pinned to a branch/revision
 
 Next steps:
-  spm-update update --level minor    # apply non-breaking updates
+  spm-update update                  # apply non-breaking updates
   spm-update apply Kingfisher@major  # apply breaking updates
   spm-update -i                      # choose interactively
 ```
@@ -103,7 +103,7 @@ Versions follow SwiftPM's rules:
 spm-update -i
 ```
 
-Steps through each outdated package and lets you pick Patch, Minor, Major or Skip. It shows the planned changes and asks before writing.
+Steps through each outdated package and lets you pick Patch, Minor, Major or Skip. Minor and Major are always listed, greyed out when there is nothing newer, so you can see whether a breaking update exists. The newest non-breaking step is highlighted. It shows the planned changes and asks before writing.
 
 ### Apply decisions
 
@@ -135,13 +135,19 @@ The plan file format (also read from stdin with `--plan -`):
 ### Bulk update
 
 ```bash
-spm-update update                  # everything to the latest version (the original behavior)
-spm-update update --level minor    # only non-breaking steps; held-back majors are listed
+spm-update update                  # non-breaking steps only; majors are held back
+spm-update update --major          # also move to newer majors (same as --level major)
+spm-update update --level patch    # patch steps only
+spm-update update --resolve        # then refresh Package.resolved
 spm-update update --skip SomePackage --only Alamofire,Kingfisher
 spm-update . update --skip Foo     # the older argument order still works
 ```
 
-In a terminal, `apply` and `update` show the changes and ask before writing. Pass `-y` to skip the prompt. Use `--dry-run` to preview without writing. `Package.resolved` is never edited; run the printed `swift package resolve` / `xcodebuild -resolvePackageDependencies` afterwards.
+In a terminal, `apply` and `update` show the changes and ask before writing. When `update` holds majors back (no `--level` or `--major`), the prompt offers "Non-breaking only" or "Include majors" and names the majors. Pass `-y` to skip the prompt. Use `--dry-run` to preview without writing. The tool never edits `Package.resolved` itself; run the printed `swift package resolve` / `xcodebuild -resolvePackageDependencies` afterwards, or pass `--resolve` to `apply`/`update` to have it run them:
+
+- each changed `.xcodeproj` is resolved through the workspace that references it (`-workspace … -scheme <first scheme>`), or with `-project` when there is none;
+- each changed `Package.swift` that has its own `Package.resolved` gets `swift package resolve` (a library without one has nothing to refresh);
+- a `Package.swift` change re-resolves every project and every package with a `Package.resolved`, because a local package feeds the `Package.resolved` of whatever uses it.
 
 ## For agents and scripts
 
@@ -167,13 +173,14 @@ A JSON dependency looks like this. The `inRange` field means the current require
  "resolved":"5.8.1","status":"outdated","update":"minor","minor":"5.12.2","inRange":true}
 ```
 
-`apply`/`update` print only what changed, plus a `next:` line. With `--json` they return `{v, dryRun?, changes:[{m,name,from,to}], skipped?, errors?, next?}`.
+`apply`/`update` print only what changed, plus a `next:` line (with `--resolve`, a `resolved <path>` or `error: resolving <path> failed: …` line per container instead). With `--json` they return `{v, dryRun?, changes:[{m,name,from,to}], skipped?, errors?, next?, resolved?:[{path,err?}]}`.
 
 | Exit code | Meaning |
 |-----------|---------|
 | 0 | success |
 | 1 | usage or validation error; nothing was written |
 | 2 | outdated dependencies found (only with `--fail-on-outdated`) |
+| 3 | changes were written, but `--resolve` failed for at least one container |
 
 ### Agent skill
 

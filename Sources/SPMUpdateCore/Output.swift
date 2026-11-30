@@ -328,7 +328,7 @@ private func footer(_ shown: [CheckedDep], _ summary: Summary, _ s: Style) -> [S
         for c in shown where c.a.update == .major && !majors.contains(c.dep.name) { majors.append(c.dep.name) }
         var cmds: [(String, String)] = []
         if summary.minor + summary.patch > 0 || majors.count < summary.outdated {
-            cmds.append(("spm-update update --level minor", "apply non-breaking updates"))
+            cmds.append(("spm-update update", "apply non-breaking updates"))
         }
         if !majors.isEmpty {
             cmds.append(("spm-update apply \(majors.map { "\($0)@major" }.joined(separator: " "))", "apply breaking updates"))
@@ -357,6 +357,8 @@ public struct PlanOptions {
     public var dryRun: Bool
     public var quiet: Bool
     public var next: String?
+    /// What `--resolve` did; nil when it wasn't asked for (then `next` is shown instead).
+    public var resolved: [ResolveStep]?
     /// Print the per-change lines.
     public var list = true
     /// Print the closing summary line.
@@ -376,7 +378,10 @@ public func renderPlan(_ plan: Plan, _ manifests: [Manifest], _ o: PlanOptions) 
                 .object([("m", .int(k.m)), ("name", .string(k.name)), ("reason", .string(k.reason))])
             })),
             ("errors", .array(plan.errors.map(JSON.string))),
-            ("next", plan.errors.isEmpty && !o.dryRun ? o.next.map(JSON.string) : nil),
+            ("next", plan.errors.isEmpty && !o.dryRun && o.resolved == nil ? o.next.map(JSON.string) : nil),
+            ("resolved", o.resolved.map { steps in
+                .array(steps.map { r in JSON.compact([("path", .string(r.label)), ("err", r.error.map(JSON.string))]) })
+            }),
         ]).render(pretty: o.pretty)
     }
     let s = o.style
@@ -389,7 +394,11 @@ public func renderPlan(_ plan: Plan, _ manifests: [Manifest], _ o: PlanOptions) 
     }
     var lines: [String] = []
     for e in plan.errors { lines.append(fancy ? paint(s, .red, "✗ \(e)") : "error: \(e)") }
-    if o.quiet { return lines.joined(separator: "\n") }
+    let resolveLines = (o.resolved ?? []).compactMap { r -> String? in
+        if let e = r.error { return fancy ? paint(s, .red, "✗ Resolving \(r.label) failed: \(e)") : "error: resolving \(r.label) failed: \(e)" }
+        return o.quiet ? nil : fancy ? "\(paint(s, .green, "✓")) Resolved \(r.label)" : "resolved \(r.label)"
+    }
+    if o.quiet { return (lines + resolveLines).joined(separator: "\n") }
 
     if plan.errors.isEmpty, o.list {
         let nameW = plan.changes.map { $0.name.utf16.count }.max() ?? 0
@@ -419,7 +428,9 @@ public func renderPlan(_ plan: Plan, _ manifests: [Manifest], _ o: PlanOptions) 
         lines.append(fancy ? paint(s, .yellow, "Dry run: \(noun), nothing written.") : "dry run: \(noun), nothing written")
     } else {
         lines.append(fancy ? paint(s, .green, "Wrote \(noun).") : "wrote \(noun)")
-        if let next = o.next {
+        if o.resolved != nil {
+            lines += resolveLines
+        } else if let next = o.next {
             lines.append(fancy ? "\(paint(s, .dim, "Refresh Package.resolved:")) \(paint(s, .cyan, next))" : "next: \(next)")
         }
     }

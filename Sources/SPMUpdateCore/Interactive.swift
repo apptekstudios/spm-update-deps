@@ -69,22 +69,34 @@ private func out(_ s: String) {
 private let gray = "\u{1b}[90m", cyan = "\u{1b}[36m", green = "\u{1b}[32m", dim = "\u{1b}[2m", reset = "\u{1b}[0m"
 private let bar = "\(gray)│\(reset)"
 
-struct Option {
+struct Option: Equatable {
     var value: String
     var label: String
     var hint: String?
+    /// Shown greyed out and skipped by the cursor.
+    var enabled = true
 }
 
 /// Shows a vertical list; returns the chosen value, or nil if cancelled.
 func promptSelect(_ message: String, _ options: [Option], initial: String) -> String? {
-    var index = options.firstIndex { $0.value == initial } ?? 0
+    var index = options.firstIndex { $0.value == initial && $0.enabled } ?? options.firstIndex(where: \.enabled) ?? 0
     var drawn = 0
+    func step(_ by: Int) {
+        for _ in options.indices {
+            index = (index + by + options.count) % options.count
+            if options[index].enabled { return }
+        }
+    }
     func draw() {
         if drawn > 0 { out("\u{1b}[\(drawn)A\u{1b}[J") }
         var lines = ["\(cyan)◆\(reset)  \(message)"]
         for (i, o) in options.enumerated() {
             let hint = o.hint.map { " \(dim)(\($0))\(reset)" } ?? ""
-            lines.append(i == index ? "\(bar)  \(green)●\(reset) \(o.label)\(hint)" : "\(bar)  \(dim)○ \(o.label)\(reset)")
+            if !o.enabled {
+                lines.append("\(bar)  \(gray)– \(o.label)\(o.hint.map { " (\($0))" } ?? "")\(reset)")
+            } else {
+                lines.append(i == index ? "\(bar)  \(green)●\(reset) \(o.label)\(hint)" : "\(bar)  \(dim)○ \(o.label)\(reset)")
+            }
         }
         lines.append("\(gray)└\(reset)")
         out(lines.joined(separator: "\n") + "\n")
@@ -97,8 +109,8 @@ func promptSelect(_ message: String, _ options: [Option], initial: String) -> St
     draw()
     while true {
         switch readKey() {
-        case .up, .left, .char("k"): index = (index + options.count - 1) % options.count
-        case .down, .right, .char("j"): index = (index + 1) % options.count
+        case .up, .left, .char("k"): step(-1)
+        case .down, .right, .char("j"): step(1)
         case .enter:
             out("\u{1b}[\(drawn)A\u{1b}[J\(gray)◇\(reset)  \(message)\n\(bar)  \(dim)\(options[index].label)\(reset)\n")
             return options[index].value
@@ -154,6 +166,42 @@ private func releasesUrl(_ url: String?) -> String? {
     return "https://github.com/\(parts[0])/\(parts[1])/releases"
 }
 
+/// The choices for one package. Minor and Major are always listed so both kinds of step are visible;
+/// one with nothing newer is shown greyed out. Patch appears only when there is one.
+func interactiveOptions(_ a: Analysis, url: String?) -> [Option] {
+    var options: [Option] = []
+    if a.status == .pinned, let latest = a.latest {
+        options.append(Option(value: latest, label: "Switch to ^\(latest)", hint: "replaces the branch/revision pin"))
+    } else {
+        if let p = a.patch { options.append(Option(value: p, label: "Patch → \(p)", hint: "bug fixes")) }
+        options.append(a.minor.map { Option(value: $0, label: "Minor → \($0)", hint: "new features, non-breaking") }
+            ?? Option(value: "minor", label: "Minor", hint: "none newer", enabled: false))
+        let notes = releasesUrl(url)
+        options.append(a.major.map { Option(value: $0, label: "Major → \($0)", hint: "breaking\(notes.map { " · \($0)" } ?? "")") }
+            ?? Option(value: "major", label: "Major", hint: "none newer", enabled: false))
+    }
+    options.append(Option(value: "skip", label: "Skip"))
+    return options
+}
+
+/// Asks `update` (run in a terminal, no level given) whether to take the held-back majors too.
+/// Returns the level to apply, or nil to cancel.
+public func chooseBulkLevel(nonBreaking: Int, all: Int, majors: [String]) -> Level? {
+    var options: [Option] = []
+    if nonBreaking > 0 {
+        options.append(Option(value: "minor", label: "Non-breaking only (\(nonBreaking) change\(nonBreaking == 1 ? "" : "s"))"))
+    }
+    let shown = majors.prefix(3).joined(separator: ", ") + (majors.count > 3 ? ", +\(majors.count - 3) more" : "")
+    options.append(Option(value: "major", label: "Include majors (\(all) change\(all == 1 ? "" : "s"))", hint: "breaking: \(shown)"))
+    options.append(Option(value: "cancel", label: "Cancel"))
+    let choice = promptSelect("Apply updates?", options, initial: nonBreaking > 0 ? "minor" : "cancel") // Enter never takes a breaking step
+    switch choice {
+    case "minor": return .minor
+    case "major": return .major
+    default: return nil
+    }
+}
+
 /// Walks the user through each outdated dependency. Returns nil if cancelled.
 public func chooseInteractively(_ checked: [CheckedDep], _ manifests: [Manifest]) -> [Decision]? {
     let candidates = checked.filter { $0.a.status == .outdated || ($0.a.status == .pinned && $0.a.latest != nil) }
@@ -166,16 +214,7 @@ public func chooseInteractively(_ checked: [CheckedDep], _ manifests: [Manifest]
     var decisions: [Decision] = []
     for (i, c) in candidates.enumerated() {
         let dep = c.dep, a = c.a
-        var options: [Option] = []
-        let notes = releasesUrl(dep.url)
-        if a.status == .pinned, let latest = a.latest {
-            options.append(Option(value: latest, label: "Switch to ^\(latest)", hint: "replaces the branch/revision pin"))
-        } else {
-            if let p = a.patch { options.append(Option(value: p, label: "Patch → \(p)", hint: "bug fixes")) }
-            if let m = a.minor { options.append(Option(value: m, label: "Minor → \(m)", hint: "new features, non-breaking")) }
-            if let m = a.major { options.append(Option(value: m, label: "Major → \(m)", hint: "breaking\(notes.map { " · \($0)" } ?? "")")) }
-        }
-        options.append(Option(value: "skip", label: "Skip"))
+        let options = interactiveOptions(a, url: dep.url)
         let resolved = a.resolved.map { ", resolved \($0)" } ?? ""
         let whereText = multi ? " in \(manifests[c.m].label)" : ""
         let message = "[\(i + 1)/\(candidates.count)] \(dep.name) (\(formatRequirement(dep.req))\(resolved))\(whereText)"

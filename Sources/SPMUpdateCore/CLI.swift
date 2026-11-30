@@ -13,7 +13,7 @@ in Package.swift and .xcodeproj files.
 Usage:
   spm-update [check] [path]               list dependencies and available updates
   spm-update apply [path] <pkg>@<target>… apply per-package decisions
-  spm-update update [path]                bulk-update every package
+  spm-update update [path]                bulk-update every package (within majors)
   spm-update -i [path]                    choose updates interactively
 
 Targets: latest | major | minor | patch | <version>
@@ -24,17 +24,18 @@ Targets: latest | major | minor | patch | <version>
 Common options:
   --format table|tsv|json   output format (default: table, or $SPM_UPDATE_FORMAT)
   --json                    same as --format json  (--pretty to indent)
-  -r, --recursive           search subfolders for manifests
+  --shallow                 don't search subfolders for manifests
   --no-cache                don't reuse version lookups from the last 10 minutes
   --timeout <s>             per-repository lookup timeout (default 30)
   -j, --jobs <n>            repositories looked up in parallel (default 16)
 
 check:  --outdated  --versions[=N]  --urls  --include-prerelease  --fail-on-outdated
-apply:  --plan <file|->  --manifest <path>  --dry-run  --force  -y  -q
-update: --level patch|minor|major (default major)  --only <pkg>  --skip <pkg>
-        --dry-run  -y  -q
+apply:  --plan <file|->  --manifest <path>  --dry-run  --force  --resolve  -y  -q
+update: --major  --level patch|minor|major (default minor)  --only <pkg>  --skip <pkg>
+        --dry-run  --resolve  -y  -q
 
-Exit codes: 0 ok, 1 error (nothing written), 2 outdated (with --fail-on-outdated)
+Exit codes: 0 ok, 1 error (nothing written), 2 outdated (with --fail-on-outdated),
+            3 written but --resolve failed
 Run 'spm-update help <command>' for details.
 """
 
@@ -68,6 +69,8 @@ let commandHelp: [Command: String] = [
       --manifest <path> only touch this manifest
       --dry-run         show the changes without writing
       --force           allow versions without a tag, and downgrades
+      --resolve         after writing, refresh Package.resolved (xcodebuild
+                        -resolvePackageDependencies / swift package resolve)
       -y, --yes         don't ask for confirmation in a terminal
       -q, --quiet       print errors only
 
@@ -76,11 +79,13 @@ let commandHelp: [Command: String] = [
     .update: """
     spm-update update [path] [options]
 
-    Bulk-updates every remote package, keeping each requirement's kind.
-      --level patch|minor|major   largest step to take (default: major = latest)
+    Bulk-updates every remote package, keeping each requirement's kind. Majors are
+    held back (and listed) unless --major is given.
+      --major                     also move to newer majors (= --level major)
+      --level patch|minor|major   largest step to take (default: minor)
       --only <pkg>                limit to these packages (repeatable, comma-separated)
       -s, --skip <pkg>            leave these packages alone (repeatable)
-      --dry-run  -y  -q           as for apply
+      --dry-run  --resolve  -y  -q   as for apply
     Branch/revision pins are never changed by update; use apply with a version.
     """,
     .interactive: """
@@ -97,7 +102,7 @@ struct Args {
     var decisions: [Decision] = []
     var format: Format = .table
     var pretty = false
-    var recursive = false
+    var recursive = true
     var cache = true
     var timeout: Double = 30
     var jobs = 16
@@ -112,7 +117,10 @@ struct Args {
     var force = false
     var yes = false
     var quiet = false
-    var level: Level = .major
+    var level: Level = .minor
+    /// `--level` or `--major` was given (otherwise a terminal `update` offers the held-back majors).
+    var levelGiven = false
+    var resolve = false
     var only = Set<String>()
     var skip = Set<String>()
     var help = false
@@ -136,7 +144,7 @@ func parseArgs(_ argv: [String], env: [String: String]) throws -> Args {
     var a = Args()
     if let f = env["SPM_UPDATE_FORMAT"], !f.isEmpty { a.format = try parseFormat(f) }
     var positionals: [String] = []
-    var levelGiven = false
+    var levelFlag: String?
     var i = 0
     while i < argv.count {
         let raw = argv[i]
@@ -161,7 +169,8 @@ func parseArgs(_ argv: [String], env: [String: String]) throws -> Args {
         case "--json": a.format = .json
         case "--tsv": a.format = .tsv
         case "--pretty": a.pretty = true
-        case "-r", "--recursive": a.recursive = true
+        case "-r", "--recursive": a.recursive = true // the default; kept so older invocations still work
+        case "--shallow": a.recursive = false
         case "--no-cache": a.cache = false
         case "--timeout":
             guard let n = Double(try value()), n > 0 else { throw UsageError("--timeout must be a positive number of seconds") }
@@ -190,7 +199,11 @@ func parseArgs(_ argv: [String], env: [String: String]) throws -> Args {
             let v = try value()
             guard let l = Level(rawValue: v) else { throw UsageError("invalid --level '\(v)' (use patch, minor or major)") }
             a.level = l
-            levelGiven = true
+            levelFlag = "--level"
+        case "--major":
+            a.level = .major
+            levelFlag = "--major"
+        case "--resolve": a.resolve = true
         case "--only": addNames(&a.only, try value())
         case "-s", "--skip": addNames(&a.skip, try value())
         case "-i", "--interactive": a.command = .interactive
@@ -227,7 +240,9 @@ func parseArgs(_ argv: [String], env: [String: String]) throws -> Args {
     }
     if paths.count > 1 { throw UsageError("unexpected argument '\(paths[1])'") }
     a.path = paths.first ?? "."
-    if levelGiven, a.command != .update { throw UsageError("--level is only valid with update") }
+    a.levelGiven = levelFlag != nil
+    if let f = levelFlag, a.command != .update { throw UsageError("\(f) is only valid with update") }
+    if a.resolve, a.command == .check { throw UsageError("--resolve is only valid with apply, update or -i") }
     if a.command == .apply, a.decisions.isEmpty, a.plan == nil {
         throw UsageError("apply needs decisions (<pkg>@<target>) or --plan <file>")
     }
@@ -287,11 +302,33 @@ private func readPlanInput(_ src: String) throws -> Data {
     return data
 }
 
-private func finishPlan(_ plan: Plan, _ checked: [CheckedDep], _ manifests: [Manifest], _ args: Args, _ style: Style) throws -> Int32 {
+/// `chosen`: the user already picked this plan in a prompt, so write without asking again; `shown`: the
+/// prompt's preview listed exactly these changes, so don't list them twice.
+private func finishPlan(_ plan: Plan, _ checked: [CheckedDep], _ manifests: [Manifest], root: String, _ args: Args,
+                        _ style: Style, chosen: Bool = false, shown: Bool = false) async throws -> Int32 {
     var o = PlanOptions(format: args.format, style: style, pretty: args.pretty, dryRun: args.dryRun, quiet: args.quiet,
                         next: resolveHint(plan, manifests))
+    /// Writes the plan, then runs `--resolve`; returns the exit code.
+    func write() async throws -> Int32 {
+        try writeChanges(plan, checked, manifests)
+        guard args.resolve else { return 0 }
+        let progress = isTTY(2) && args.format == .table && !args.quiet
+        let steps = await runResolve(plan, manifests, root: root) { label in
+            if progress { FileHandle.standardError.write(Data("\r\u{1b}[2KResolving \(label)…".utf8)) }
+        }
+        if progress { FileHandle.standardError.write(Data("\r\u{1b}[2K".utf8)) }
+        o.resolved = steps
+        return steps.contains { $0.error != nil } ? 3 : 0
+    }
     let interactiveTerm = isTTY(1) && isTTY(0) && args.format == .table
     let canWrite = plan.errors.isEmpty && !plan.changes.isEmpty
+
+    if canWrite, !args.dryRun, chosen {
+        let code = try await write()
+        o.list = !shown
+        emit(renderPlan(plan, manifests, o))
+        return code
+    }
 
     if canWrite, !args.dryRun, interactiveTerm, !args.yes {
         var preview = o
@@ -302,16 +339,17 @@ private func finishPlan(_ plan: Plan, _ checked: [CheckedDep], _ manifests: [Man
             emit("Nothing written.")
             return 0
         }
-        try writeChanges(plan, checked, manifests)
+        let code = try await write()
         o.list = false
         emit(renderPlan(plan, manifests, o))
-        return 0
+        return code
     }
 
-    if canWrite, !args.dryRun { try writeChanges(plan, checked, manifests) }
+    var code: Int32 = plan.errors.isEmpty ? 0 : 1
+    if canWrite, !args.dryRun { code = try await write() }
     let text = renderPlan(plan, manifests, o)
     if !text.isEmpty { emit(text) }
-    return plan.errors.isEmpty ? 0 : 1
+    return code
 }
 
 public func run(_ argv: [String]) async throws -> Int32 {
@@ -348,12 +386,30 @@ public func run(_ argv: [String]) async throws -> Int32 {
                                       urls: args.urls)))
         return args.failOnOutdated && summarize(checked).outdated > 0 ? 2 : 0
     case .apply:
-        return try finishPlan(planDecisions(checked, manifests, decisions, force: args.force), checked, manifests, args, style)
+        return try await finishPlan(planDecisions(checked, manifests, decisions, force: args.force), checked, manifests, root: root, args, style)
     case .update:
-        return try finishPlan(planBulk(checked, level: args.level, only: args.only, skip: args.skip), checked, manifests, args, style)
+        let plan = planBulk(checked, level: args.level, only: args.only, skip: args.skip)
+        // In a terminal with no level given, offer the majors that the default holds back.
+        if !args.levelGiven, !args.yes, !args.dryRun, isTTY(0), isTTY(1), args.format == .table, plan.errors.isEmpty {
+            let all = planBulk(checked, level: .major, only: args.only, skip: args.skip)
+            let majors = heldBackMajors(plan, all)
+            if !majors.isEmpty {
+                var preview = PlanOptions(format: args.format, style: style, pretty: args.pretty, dryRun: true, quiet: false, next: nil)
+                preview.footer = false
+                let text = renderPlan(plan, manifests, preview)
+                if !text.isEmpty { emit(text) }
+                guard let level = chooseBulkLevel(nonBreaking: plan.changes.count, all: all.changes.count, majors: majors) else {
+                    emit("Nothing written.")
+                    return 0
+                }
+                return try await finishPlan(level == .major ? all : plan, checked, manifests, root: root, args, style,
+                                            chosen: true, shown: level != .major)
+            }
+        }
+        return try await finishPlan(plan, checked, manifests, root: root, args, style)
     case .interactive:
         guard let chosen = chooseInteractively(checked, manifests), !chosen.isEmpty else { return 0 }
-        return try finishPlan(planDecisions(checked, manifests, chosen, force: false), checked, manifests, args, style)
+        return try await finishPlan(planDecisions(checked, manifests, chosen, force: false), checked, manifests, root: root, args, style)
     }
 }
 

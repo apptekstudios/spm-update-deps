@@ -244,6 +244,12 @@ public func planBulk(_ checked: [CheckedDep], level: Level, only: Set<String>, s
     return plan
 }
 
+/// The changes `all` (a `--level major` plan) makes beyond `nonBreaking`, as `Name ^2.0.0`.
+public func heldBackMajors(_ nonBreaking: Plan, _ all: Plan) -> [String] {
+    all.changes.filter { c in !nonBreaking.changes.contains { $0.c == c.c && $0.to == c.to } }
+        .map { "\($0.name) \(formatRequirement($0.to))" }
+}
+
 /// Writes all changes. Every manifest is edited in memory first so a failure writes nothing.
 public func writeChanges(_ plan: Plan, _ checked: [CheckedDep], _ manifests: [Manifest]) throws {
     var order: [Int] = []
@@ -289,4 +295,91 @@ public func resolveHint(_ plan: Plan, _ manifests: [Manifest]) -> String? {
     if types.contains(.package) { hints.append("swift package resolve") }
     if types.contains(.xcodeproj) { hints.append("xcodebuild -resolvePackageDependencies") }
     return hints.isEmpty ? nil : hints.joined(separator: " && ")
+}
+
+// MARK: - --resolve
+
+/// One `--resolve` run: what was resolved (relative to the root) and why it failed, if it did.
+public struct ResolveStep: Equatable, Sendable {
+    public var label: String
+    public var error: String?
+}
+
+struct ResolveTarget: Equatable {
+    var label: String
+    /// An `.xcworkspace` (needs a scheme), an `.xcodeproj`, or a package folder.
+    var path: String
+    var kind: Kind
+    enum Kind { case workspace, project, package }
+}
+
+/// What to re-resolve after `plan` is written. Each Xcode project resolves through the workspace that
+/// builds it (Xcode reads and writes only the opened container's Package.resolved). A local package
+/// feeds the Package.resolved of whatever uses it, so a Package.swift change also re-resolves every
+/// project and every package that keeps its own Package.resolved; a package without one is a library
+/// with nothing to refresh.
+func resolveTargets(_ plan: Plan, _ manifests: [Manifest], root: String) -> [ResolveTarget] {
+    let changed = Set(plan.changes.map(\.m))
+    let packageChanged = changed.contains { manifests[$0].type == .package }
+    var out: [ResolveTarget] = []
+    func label(_ path: String) -> String {
+        let rel = Path.relative(root, path)
+        return rel.isEmpty || rel.hasPrefix("..") ? Path.basename(path) : rel
+    }
+    for (i, m) in manifests.enumerated() where changed.contains(i) || packageChanged {
+        let t: ResolveTarget
+        switch m.type {
+        case .xcodeproj:
+            let proj = Path.dirname(m.path)
+            if let ws = owningWorkspace(proj) {
+                t = ResolveTarget(label: label(ws), path: ws, kind: .workspace)
+            } else {
+                t = ResolveTarget(label: label(proj), path: proj, kind: .project)
+            }
+        case .package:
+            guard m.resolvedPath != nil else { continue }
+            t = ResolveTarget(label: label(m.path), path: Path.dirname(m.path), kind: .package)
+        }
+        if !out.contains(t) { out.append(t) }
+    }
+    return out
+}
+
+/// The line worth showing from a failed resolve: the last `error:` line, else the last line.
+func resolveError(_ r: ProcessResult) -> String {
+    if r.timedOut { return "timed out" }
+    let text = String(decoding: r.stderr, as: UTF8.self) + "\n" + String(decoding: r.stdout, as: UTF8.self)
+    let lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    var line = lines.last { $0.contains("error:") } ?? lines.last ?? "exited with \(r.status)"
+    if let r = line.range(of: "error:") { line = line[r.upperBound...].trimmingCharacters(in: .whitespaces) }
+    return line.count > 300 ? String(line.prefix(300)) + "…" : line
+}
+
+/// Runs `xcodebuild -resolvePackageDependencies` / `swift package resolve` for each target, one at a time.
+func runResolve(_ plan: Plan, _ manifests: [Manifest], root: String,
+                starting: (String) -> Void = { _ in }) async -> [ResolveStep] {
+    var steps: [ResolveStep] = []
+    for t in resolveTargets(plan, manifests, root: root) {
+        starting(t.label)
+        var args: [String]
+        switch t.kind {
+        case .project:
+            args = ["xcodebuild", "-resolvePackageDependencies", "-project", t.path]
+        case .package:
+            args = ["swift", "package", "--package-path", t.path, "resolve"]
+        case .workspace:
+            // xcodebuild needs a scheme with -workspace; any scheme resolves the whole workspace.
+            let list = await runProcess(["xcodebuild", "-list", "-json", "-workspace", t.path], timeout: 300)
+            guard list.status == 0 else { steps.append(ResolveStep(label: t.label, error: resolveError(list))); continue }
+            let json = try? JSONSerialization.jsonObject(with: list.stdout) as? [String: Any]
+            guard let scheme = ((json?["workspace"] as? [String: Any])?["schemes"] as? [String])?.first else {
+                steps.append(ResolveStep(label: t.label, error: "no scheme to resolve with; open it in Xcode once"))
+                continue
+            }
+            args = ["xcodebuild", "-resolvePackageDependencies", "-workspace", t.path, "-scheme", scheme]
+        }
+        let r = await runProcess(args, timeout: 1800)
+        steps.append(ResolveStep(label: t.label, error: r.status == 0 && !r.timedOut ? nil : resolveError(r)))
+    }
+    return steps
 }

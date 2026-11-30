@@ -137,7 +137,7 @@ final class CheckEndToEndTests: XCTestCase {
     func testPlainTableHasNoANSIWhenPiped() throws {
         let r = try cli([freshProject()])
         XCTAssertFalse(r.out.contains("\u{1b}["))
-        XCTAssertTrue(r.out.contains("next: spm-update update --level minor | spm-update apply Alpha@major"))
+        XCTAssertTrue(r.out.contains("next: spm-update update | spm-update apply Alpha@major"))
     }
 
     func testFailOnOutdatedExits2() throws {
@@ -179,6 +179,21 @@ final class CheckEndToEndTests: XCTestCase {
         let text = read(Path.join(dir, "Package.swift"))
         XCTAssertTrue(text.contains(#"from: "1.0.5")"#), text)
         XCTAssertTrue(text.contains(#""3.2.0"..<"4.0.0")"#), text)
+    }
+
+    func testSearchesSubfoldersUnlessShallow() throws {
+        let u = Env.urls
+        let dir = makeTempDir(Path.join(Env.tmp, "nested"))
+        try FileManager.default.createDirectory(atPath: Path.join(dir, "Modules/Kit"), withIntermediateDirectories: true)
+        write(Path.join(dir, "Modules/Kit/Package.swift"), "let package = Package(name: \"Kit\", dependencies: [\n  .package(url: \"\(u["Gamma"]!)\", from: \"3.0.0\"),\n])\n")
+        let nested = try cli(["check", dir, "--tsv"])
+        XCTAssertEqual(nested.out.components(separatedBy: "\n").first, "#0 Modules/Kit/Package.swift")
+        let shallow = try cli(["check", dir, "--tsv", "--shallow"])
+        XCTAssertEqual(shallow.code, 1)
+        XCTAssertTrue(shallow.err.contains("no Package.swift or .xcodeproj in \(dir) (drop --shallow to search subfolders)"), shallow.err)
+        write(Path.join(dir, "Package.swift"), "let package = Package(name: \"App\", dependencies: [\n  .package(url: \"\(u["Beta"]!)\", exact: \"1.0.0\"),\n])\n")
+        XCTAssertEqual(try cli(["check", dir, "--tsv"]).out.components(separatedBy: "\n").first, "#0 Package.swift\t#1 Modules/Kit/Package.swift")
+        XCTAssertEqual(try cli(["check", dir, "--tsv", "--shallow"]).out.components(separatedBy: "\n").first, "#0 Package.swift")
     }
 
     func testLargeJSONIsNotTruncatedThroughASlowPipe() throws {
@@ -261,8 +276,17 @@ final class UpdateEndToEndTests: XCTestCase {
         XCTAssertEqual(r.code, 0)
         XCTAssertEqual(r.out, "")
         let text = read(Path.join(dir, "Package.swift"))
-        XCTAssertTrue(text.contains(#".upToNextMajor(from: "2.0.0")"#))
+        XCTAssertTrue(text.contains(#".upToNextMajor(from: "1.1.0")"#))
         XCTAssertTrue(text.contains(#"exact: "1.0.0""#))
+    }
+
+    func testMajorsHeldBackUnlessMajor() throws {
+        let dir = freshProject()
+        XCTAssertEqual(try cli(["update", dir, "--dry-run", "--only", "Alpha"]).out, "Alpha\t^1.0.0 -> ^1.1.0\ndry run: 1 change, nothing written")
+        XCTAssertEqual(try cli(["update", dir, "--dry-run", "--only", "Alpha", "--major"]).out, "Alpha\t^1.0.0 -> ^2.0.0\ndry run: 1 change, nothing written")
+        let wrong = try cli(["check", dir, "--major"])
+        XCTAssertEqual(wrong.code, 1)
+        XCTAssertTrue(wrong.err.contains("--major is only valid with update"), wrong.err)
     }
 
     func testXcodeProjectsEditedInPlace() throws {
@@ -286,5 +310,73 @@ final class UpdateEndToEndTests: XCTestCase {
         let after = read(Path.join(dir, "App.xcodeproj/project.pbxproj"))
         XCTAssertTrue(after.contains("version = 1.0.5;"))
         XCTAssertTrue(after.contains("minimumVersion = 3.2.0;"))
+    }
+}
+
+final class ResolveEndToEndTests: XCTestCase {
+    /// A tagged repo with a real manifest, so `swift package resolve` can use it.
+    private func packageRepo(_ name: String, _ tags: [String]) throws -> String {
+        let dir = Path.join(makeTempDir(Path.join(Env.tmp, "pkg")), name)
+        try FileManager.default.createDirectory(atPath: Path.join(dir, "Sources/\(name)"), withIntermediateDirectories: true)
+        write(Path.join(dir, "Package.swift"), """
+        // swift-tools-version:5.9
+        import PackageDescription
+        let package = Package(name: "\(name)", products: [.library(name: "\(name)", targets: ["\(name)"])], targets: [.target(name: "\(name)")])
+
+        """)
+        write(Path.join(dir, "Sources/\(name)/\(name).swift"), "public let x = 1\n")
+        try sh(["git", "init", "-q"], cwd: dir)
+        try sh(["git", "add", "-A"], cwd: dir)
+        try sh(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], cwd: dir)
+        for t in tags { try sh(["git", "tag", t], cwd: dir) }
+        return "file://\(dir)"
+    }
+
+    private func project(_ url: String) throws -> String {
+        let dir = makeTempDir(Path.join(Env.tmp, "res"))
+        write(Path.join(dir, "Package.swift"), """
+        // swift-tools-version:5.9
+        import PackageDescription
+        let package = Package(name: "R", dependencies: [.package(url: "\(url)", exact: "1.0.0")])
+
+        """)
+        return dir
+    }
+
+    private func pinned(_ dir: String) -> String? {
+        let pins = readResolved(Path.join(dir, "Package.resolved"))
+        return pins.values.first?.version
+    }
+
+    func testResolveRefreshesPackageResolved() throws {
+        let dir = try project(try packageRepo("Delta", ["1.0.0", "1.1.0"]))
+        try sh(["swift", "package", "--package-path", dir, "resolve"])
+        XCTAssertEqual(pinned(dir), "1.0.0")
+        let r = try cli(["update", dir, "--resolve", "-y"])
+        XCTAssertEqual(r.code, 0, r.err)
+        XCTAssertEqual(r.out, "Delta\t=1.0.0 -> =1.1.0\nwrote 1 change\nresolved Package.swift")
+        XCTAssertEqual(pinned(dir), "1.1.0")
+    }
+
+    func testResolveFailureExits3AndKeepsTheEdit() throws {
+        let dir = try project(try packageRepo("Epsilon", ["1.0.0", "1.1.0"]))
+        try sh(["swift", "package", "--package-path", dir, "resolve"])
+        // Break the manifest's other half so SwiftPM can't load it after the edit.
+        write(Path.join(dir, "Package.swift"), read(Path.join(dir, "Package.swift")) + "let broken: Int = \"x\"\n")
+        let r = try cli(["update", dir, "--resolve", "--json"])
+        XCTAssertEqual(r.code, 3)
+        let doc = json(r.out)
+        XCTAssertNil(doc["next"])
+        let steps = doc["resolved"] as! [[String: Any]]
+        XCTAssertEqual(steps.count, 1)
+        XCTAssertEqual(steps[0]["path"] as? String, "Package.swift")
+        XCTAssertNotNil(steps[0]["err"] as? String) // present only on failure, like a dependency's err
+        XCTAssertTrue(read(Path.join(dir, "Package.swift")).contains(#"exact: "1.1.0""#))
+    }
+
+    func testResolveIsOnlyForCommandsThatWrite() throws {
+        let r = try cli(["check", freshProject(), "--resolve"])
+        XCTAssertEqual(r.code, 1)
+        XCTAssertTrue(r.err.contains("--resolve is only valid with apply, update or -i"), r.err)
     }
 }

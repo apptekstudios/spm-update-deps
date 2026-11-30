@@ -172,8 +172,11 @@ private func locateRequirementBlock(_ b: Bytes, in obj: PbxObject) -> BlockLocat
         guard j < obj.close, b[j] == UInt8(ascii: "{") else { continue }
         let open = j + 1
         guard let close = firstIndex(of: [UInt8(ascii: "}")], in: b, from: open), close < obj.close else { return nil }
+        // Indent with the line's leading whitespace only: the key may follow other fields on its line.
         let lineStart = (lastIndex(of: UInt8(ascii: "\n"), in: b, before: at) ?? -1) + 1
-        return BlockLocation(open: open, close: close, indent: Array(b[lineStart..<at]))
+        var indentEnd = lineStart
+        while indentEnd < at, b[indentEnd] == UInt8(ascii: " ") || b[indentEnd] == UInt8(ascii: "\t") { indentEnd += 1 }
+        return BlockLocation(open: open, close: close, indent: Array(b[lineStart..<indentEnd]))
     }
     return nil
 }
@@ -223,9 +226,15 @@ public func editXcodeProject(_ text: String, _ edits: [XcodeEdit]) throws -> Str
         guard let loc = locateRequirementBlock(b, id: e.id) else {
             throw ToolError("can't locate the requirement block for \(e.name) in project.pbxproj; edit it in Xcode")
         }
+        let fields = requirementToPbx(e.next)
+        if !b[loc.open..<loc.close].contains(UInt8(ascii: "\n")) {
+            // A block written on one line stays on one line, as Xcode writes `{isa = PBXBuildFile; ... }`.
+            b.replaceSubrange(loc.open..<loc.close, with: Bytes(fields.map { "\($0.0) = \(pbxValue($0.1)); " }.joined().utf8))
+            continue
+        }
         let indent = String(decoding: loc.indent, as: UTF8.self)
         let inner = indent.contains("\t") ? indent + "\t" : indent + "  "
-        let body = requirementToPbx(e.next).map { "\n\(inner)\($0.0) = \(pbxValue($0.1));" }.joined()
+        let body = fields.map { "\n\(inner)\($0.0) = \(pbxValue($0.1));" }.joined()
         b.replaceSubrange(loc.open..<loc.close, with: Bytes((body + "\n" + indent).utf8))
     }
     return String(decoding: b, as: UTF8.self)

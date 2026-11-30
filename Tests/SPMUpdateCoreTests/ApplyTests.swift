@@ -131,3 +131,63 @@ final class OutputTests: XCTestCase {
         XCTAssertEqual(JSON.compact([("a", nil), ("b", .bool(false)), ("c", .array([])), ("d", .int(0))]).render(pretty: false), #"{"d":0}"#)
     }
 }
+
+final class ResolveTargetTests: XCTestCase {
+    func testWorkspaceOwnsProjectAndPackageChangesResolveEverything() throws {
+        let root = makeTempDir("spm-update-resolve")
+        let fm = FileManager.default
+        for d in ["App.xcodeproj", "App.xcworkspace", "Tool.xcodeproj", "Modules/Kit", "Modules/Lib"] {
+            try fm.createDirectory(atPath: Path.join(root, d), withIntermediateDirectories: true)
+        }
+        try Data(#"<Workspace version = "1.0"><FileRef location = "group:App.xcodeproj"></FileRef></Workspace>"#.utf8)
+            .write(to: URL(fileURLWithPath: Path.join(root, "App.xcworkspace/contents.xcworkspacedata")))
+        let ms = [
+            Manifest(path: Path.join(root, "App.xcodeproj/project.pbxproj"), label: "App.xcodeproj", type: .xcodeproj, resolvedPath: nil, deps: []),
+            Manifest(path: Path.join(root, "Tool.xcodeproj/project.pbxproj"), label: "Tool.xcodeproj", type: .xcodeproj, resolvedPath: nil, deps: []),
+            Manifest(path: Path.join(root, "Modules/Kit/Package.swift"), label: "Modules/Kit/Package.swift", type: .package,
+                     resolvedPath: Path.join(root, "Modules/Kit/Package.resolved"), deps: []),
+            Manifest(path: Path.join(root, "Modules/Lib/Package.swift"), label: "Modules/Lib/Package.swift", type: .package, resolvedPath: nil, deps: []),
+        ]
+        func change(_ m: Int) -> Change { Change(c: 0, m: m, name: "X", from: .version(.exact, "1.0.0"), to: .version(.exact, "1.1.0")) }
+        func targets(_ ms2: [Int]) -> [String] {
+            var p = Plan()
+            p.changes = ms2.map(change)
+            return resolveTargets(p, ms, root: root).map { "\($0.kind) \($0.label)" }
+        }
+        XCTAssertEqual(targets([1]), ["project Tool.xcodeproj"])
+        XCTAssertEqual(targets([0]), ["workspace App.xcworkspace"])
+        // A local package (Lib) changed: every project, and every package with its own Package.resolved.
+        XCTAssertEqual(targets([3]), ["workspace App.xcworkspace", "project Tool.xcodeproj", "package Modules/Kit/Package.swift"])
+    }
+
+    func testResolveErrorPicksTheErrorLine() {
+        let r = ProcessResult(status: 1, stdout: Data("Resolving…\n".utf8),
+                              stderr: Data("note: x\nxcodebuild: error: Could not resolve package dependencies:\n  bad\n".utf8), timedOut: false)
+        XCTAssertEqual(resolveError(r), "Could not resolve package dependencies:")
+    }
+}
+
+final class InteractiveChoiceTests: XCTestCase {
+    private func labels(_ a: Analysis) -> [String] {
+        interactiveOptions(a, url: nil).map { "\($0.enabled ? "" : "-")\($0.label)\($0.hint.map { " (\($0))" } ?? "")" }
+    }
+
+    func testMinorAndMajorAlwaysListed() {
+        let both = checked("Beta", .version(.upToNextMajor, "2.3.0")).a
+        XCTAssertEqual(labels(both), ["Patch → 2.3.2 (bug fixes)", "Minor → 2.4.1 (new features, non-breaking)", "Major → 3.0.0 (breaking)", "Skip"])
+        let majorOnly = checked("Beta", .version(.upToNextMajor, "2.4.1")).a
+        XCTAssertEqual(labels(majorOnly), ["-Minor (none newer)", "Major → 3.0.0 (breaking)", "Skip"])
+        let upToDate = checked("Beta", .version(.exact, "3.0.0")).a
+        XCTAssertEqual(labels(upToDate), ["-Minor (none newer)", "-Major (none newer)", "Skip"])
+    }
+
+    func testHeldBackMajorsAreTheExtraMajorChanges() {
+        let deps = [checked("Beta", .version(.upToNextMajor, "2.3.0")), checked("Gamma", .version(.upToNextMajor, "2.4.1")),
+                    checked("Delta", .version(.exact, "3.0.0"))]
+        let nonBreaking = planBulk(deps, level: .minor, only: [], skip: [])
+        let all = planBulk(deps, level: .major, only: [], skip: [])
+        XCTAssertEqual(changes(nonBreaking), ["Beta ^2.3.0 -> ^2.4.1"])
+        XCTAssertEqual(heldBackMajors(nonBreaking, all), ["Beta ^3.0.0", "Gamma ^3.0.0"])
+        XCTAssertEqual(heldBackMajors(all, all), [])
+    }
+}

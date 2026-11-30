@@ -180,6 +180,26 @@ final class XcodeTests: XCTestCase {
         XCTAssertEqual(formatRequirement(re.first { $0.name == "swift-log" }!.req), ">=1.5.0 <2.0.0")
     }
 
+    func testRequirementBlockAfterOtherFieldsOnItsLine() throws {
+        func project(_ obj: String) -> String {
+            "// !$*UTF8*$!\n{\n\tobjects = {\n\(obj)\n\t};\n\trootObject = R;\n}\n"
+        }
+        let head = "\t\tA5 = {isa = XCRemoteSwiftPackageReference; repositoryURL = \"https://example.com/Foo.git\"; "
+        let next = Requirement.version(.upToNextMajor, "1.2.0")
+        // Written on one line: stays on one line.
+        let inline = project(head + "requirement = {kind = upToNextMajorVersion; minimumVersion = 1.0.0;}; };")
+        XCTAssertEqual(try editXcodeProject(inline, [XcodeEdit(id: "A5", name: "Foo", next: next)]),
+                       project(head + "requirement = {kind = upToNextMajorVersion; minimumVersion = 1.2.0; }; };"))
+        // Multi-line block opened after other fields: indented from the line's whitespace, not its whole prefix.
+        let multi = project(head + "requirement = {\n\t\t\t\tkind = upToNextMajorVersion;\n\t\t\t\tminimumVersion = 1.0.0;\n\t\t\t};\n\t\t};")
+        XCTAssertEqual(try editXcodeProject(multi, [XcodeEdit(id: "A5", name: "Foo", next: next)]),
+                       project(head + "requirement = {\n\t\t\tkind = upToNextMajorVersion;\n\t\t\tminimumVersion = 1.2.0;\n\t\t};\n\t\t};"))
+        // A block closing at the object's own indent can't be told apart from the object's end: refuse, don't guess.
+        let ambiguous = project(head + "requirement = {\n\t\t\tkind = upToNextMajorVersion;\n\t\t\tminimumVersion = 1.0.0;\n\t\t}; };")
+        XCTAssertThrowsError(try editXcodeProject(ambiguous, [XcodeEdit(id: "A5", name: "Foo", next: next)]))
+        XCTAssertEqual(formatRequirement(parseXcodeProject(try editXcodeProject(inline, [XcodeEdit(id: "A5", name: "Foo", next: next)]))[0].req), "^1.2.0")
+    }
+
     func testQuotesValuesThatNeedIt() throws {
         let out = try editXcodeProject(pbx, [XcodeEdit(id: id("Alamofire"), name: "Alamofire", next: .branch("feature-x"))])
         XCTAssertTrue(out.contains(#"branch = "feature-x";"#))
